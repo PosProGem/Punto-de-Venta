@@ -4768,28 +4768,34 @@ async function preguntarPausar() {
             return { ...item, can: q, cant: q, cantidad: q };
         });
 
-        // 🔍 EL ESCUDO POR NOMBRE: Busca si ya existe una pausa con este mismo nombre exacto
-        let nombreBuscado = n.trim().toLowerCase();
-        let existentePorNombre = (Array.isArray(pausadas) ? pausadas : []).find(p => String(p.nom || "").trim().toLowerCase() === nombreBuscado);
+       
+           // 🔍 EL ESCUDO POR NOMBRE + SUCURSAL
+let nombreBuscado = n.trim().toLowerCase();
+let sucBuscada = String(sucActual).replace(/📍/g, '').trim().toLowerCase();
 
-        // Si ya hay una con ese nombre, reciclamos su ID para sobreescribirla. Si no, generamos uno nuevo.
-        let idUnico = window.idVentaPausadaActual 
-            ? String(window.idVentaPausadaActual) 
-            : (existentePorNombre ? String(existentePorNombre.id) : generarIdPB());
+let existentePorNombre = (Array.isArray(pausadas) ? pausadas : []).find(p =>
+    String(p.nom || "").trim().toLowerCase() === nombreBuscado &&
+    String(p.sucursal || "Matriz").replace(/📍/g, '').trim().toLowerCase() === sucBuscada
+);
 
-        let nuevaPausada = {
-            id: idUnico,
-            doc_id: idUnico,
-            nom: n.trim(),
-            total: totalActual,
-            items: itemsLimpios,
-            sucursal: sucActual,
-            ultima_pausa_hora: horaPausa,
-            cajero_pauso: cajeroActual,
-            caja_negra: [...(window.historialVentaActual || [])],
-            sync_pendiente: !navigator.onLine,
-            en_nube: existentePorNombre ? !!existentePorNombre.en_nube : false
-        };
+let idUnico = window.idVentaPausadaActual
+    ? String(window.idVentaPausadaActual)
+    : (existentePorNombre ? String(existentePorNombre.id) : generarIdPB());
+
+let nuevaPausada = {
+    id: idUnico,
+    doc_id: idUnico,
+    nom: n.trim(),
+    total: totalActual,
+    items: itemsLimpios,
+    sucursal: sucActual,
+    ultima_pausa_hora: horaPausa,
+    updatedAt: Date.now(), // 🕒 Hora exacta de la última modificación
+    cajero_pauso: cajeroActual,
+    caja_negra: [...(window.historialVentaActual || [])],
+    sync_pendiente: !navigator.onLine,
+    en_nube: existentePorNombre ? !!existentePorNombre.en_nube : false
+};
 
         if (typeof registrarEventoVenta === 'function') {
             registrarEventoVenta("PAUSA", `Pausa por [${cajeroActual}]. Total: $${totalActual}. Nombre: "${n}"`);
@@ -4930,6 +4936,10 @@ function confirmarEliminarPausada() {
 
         pausadas.splice(i, 1);
         localStorage.setItem("pos_pausadas_v6", JSON.stringify(pausadas));
+
+        if (window.dbLocal && dbLocal.pausadas) {
+    dbLocal.pausadas.delete(idReal).catch(() => {});
+}
 
         // ☁️ BORRADO DEFINITIVO EN LA NUBE
         if (typeof pb !== 'undefined' && navigator.onLine) {
@@ -5174,50 +5184,74 @@ function renderTablaPausadas() {
     if(lista) {
         lista.innerHTML = html;
     }
-    // =========================================================
+// =========================================================
 // 📡 ESCÁNER EN VIVO: Sincronización celular-PC al instante
 // =========================================================
 if (typeof pb !== 'undefined') {
-    // Escuchamos cualquier cambio en la colección de pausadas
     pb.collection('pausadas').subscribe('*', function (e) {
-        
-        // 1. Si la PC (u otro cajero) CREÓ o ACTUALIZÓ una venta pausada:
+        const pbId = String(e.record.id || '');
+        const docId = String(e.record.doc_id || pbId);
+
+        // 1. Si otro dispositivo CREÓ o ACTUALIZÓ una venta pausada:
         if (e.action === 'create' || e.action === 'update') {
-            let registroNube = e.record.data || e.record; // Dependiendo de cómo guardes el JSON
-            
-            // Buscamos si ya la tenemos en la memoria del celular
-            let index = pausadas.findIndex(p => String(p.id) === String(registroNube.id) || String(p.id) === String(e.record.doc_id));
-            
+            let registroNube = Object.assign({}, e.record.data || e.record);
+            if (!registroNube.id) registroNube.id = docId;
+            registroNube.pb_id = pbId;
+            registroNube.updatedAt = registroNube.updatedAt || new Date(e.record.updated).getTime();
+
+            let index = pausadas.findIndex(p =>
+                String(p.id) === String(registroNube.id) ||
+                String(p.id) === docId ||
+                String(p.id) === pbId
+            );
+
             if (index !== -1) {
-                pausadas[index] = registroNube; // Actualizamos
+                // Solo sobrescribimos si el de la nube es igual o más reciente
+                let localTime = Number(pausadas[index].updatedAt || 0);
+                if (registroNube.updatedAt >= localTime) {
+                    pausadas[index] = registroNube;
+                }
             } else {
-                pausadas.push(registroNube); // Agregamos la nueva
+                pausadas.push(registroNube);
             }
-        } 
-        // 2. Si alguien la COBRÓ o ELIMINÓ, la borramos del celular
+
+            if (window.dbLocal && dbLocal.pausadas) {
+                dbLocal.pausadas.put(registroNube).catch(() => {});
+            }
+        }
+        // 2. Si alguien la COBRÓ o ELIMINÓ, la borramos de RAM, localStorage e IndexedDB
         else if (e.action === 'delete') {
-            pausadas = pausadas.filter(p => String(p.id) !== String(e.record.doc_id) && String(p.id) !== String(e.record.id));
+            pausadas = pausadas.filter(p =>
+                String(p.id) !== docId &&
+                String(p.id) !== pbId &&
+                String(p.pb_id || '') !== pbId
+            );
+            if (window.dbLocal && dbLocal.pausadas) {
+                dbLocal.pausadas.delete(docId).catch(() => {});
+                if (pbId !== docId) dbLocal.pausadas.delete(pbId).catch(() => {});
+            }
         }
 
-        // 🌟 3. REACCIÓN AUTOMÁTICA EN LA PANTALLA DEL CELULAR 🌟
-        
-        // Actualizamos la campanita/contador sin tocar nada
+        // Guardamos el estado sincronizado en localStorage para que no reviva al recargar
+        try {
+            localStorage.setItem("pos_pausadas_v6", JSON.stringify(pausadas));
+        } catch (err) {}
+
+        // 3. REACCIÓN AUTOMÁTICA EN PANTALLA
         if (typeof actualizarContadorPausadas === 'function') {
             actualizarContadorPausadas();
         }
 
-        // Si el cajero tiene la ventana de pausadas abierta en ese momento, 
-        // ¡la tabla se actualiza sola frente a sus ojos!
         let modal = document.getElementById('modalPausadas');
         if (modal && modal.style.display === 'block') {
             let sucLimpia = String(typeof sucursalActual !== 'undefined' ? sucursalActual : 'Matriz').replace(/📍/g, '').trim().toLowerCase();
-            
+
             pausadasFiltradas = pausadas.filter(p => {
-                if(!p || p.nom === "FANTASMA") return false;
+                if (!p || p.nom === "FANTASMA") return false;
                 let sucVenta = String(p.sucursal || 'Matriz').replace(/📍/g, '').trim().toLowerCase();
                 return sucVenta === sucLimpia;
             });
-            
+
             if (typeof renderTablaPausadas === 'function') {
                 renderTablaPausadas();
             }
@@ -16914,25 +16948,74 @@ window.addEventListener('online', async () => {
 
     let zombiesVentas = JSON.parse(localStorage.getItem('pos_zombies_pausadas') || '[]');
 
-    // 1. Sincronizar VENTAS pausadas hacia PocketBase
-    for (let p of pausadas) {
-        if (!p || !p.id) continue;
-        let idTarget = String(p.id);
-        
-        // 🚫 EL ESCUDO: Si el ticket está marcado para morir, NO lo resucites
-        if (zombiesVentas.includes(idTarget) || p.nom === "FANTASMA") continue;
+   // 1. Sincronizar SOLO ventas pausadas pendientes hacia PocketBase (con control de hora)
+let negIdSync = (typeof pb !== 'undefined' && pb.authStore && (pb.authStore.record?.negocio_id || pb.authStore.model?.negocio_id))
+                || (typeof negocio_id !== 'undefined' ? negocio_id : '')
+                || localStorage.getItem('pos_negocio_id_saas') || '';
 
-        try {
-            await pb.collection("pausadas").update(idTarget, { doc_id: idTarget, data: p }, { requestKey: null });
+let idsParaBorrarLocal = [];
+
+for (let i = 0; i < pausadas.length; i++) {
+    let p = pausadas[i];
+    if (!p || !p.id) continue;
+    let idTarget = String(p.id);
+
+    // 🚫 1. Si está marcada para morir, NO la resucites
+    if (zombiesVentas.includes(idTarget) || p.nom === "FANTASMA") continue;
+
+    // 🛑 2. CLAVE: Si ya está sincronizada, NO la vuelvas a subir
+    if (!p.sync_pendiente) continue;
+
+    let horaLocal = Number(p.updatedAt || 0);
+    let payload = {
+        id: idTarget,
+        doc_id: idTarget,
+        negocio_id: negIdSync,
+        data: { ...p, sync_pendiente: false, en_nube: true }
+    };
+
+    try {
+        // Revisamos qué hay en la nube antes de pisar
+        let regNube = await pb.collection("pausadas").getOne(idTarget, { requestKey: null });
+        let horaNube = Number(regNube?.data?.updatedAt || new Date(regNube.updated).getTime() || 0);
+
+        if (horaLocal >= horaNube) {
+            await pb.collection("pausadas").update(idTarget, payload, { requestKey: null });
             p.sync_pendiente = false;
             p.en_nube = true;
-        } catch (e) {
-            pb.collection("pausadas").create({ id: idTarget, doc_id: idTarget, data: p }, { requestKey: null })
-              .then(() => { p.sync_pendiente = false; p.en_nube = true; })
-              .catch(() => {});
+        } else {
+            // La nube tiene una versión más reciente: nos quedamos con la de la nube
+            pausadas[i] = { ...regNube.data, id: idTarget, doc_id: idTarget, sync_pendiente: false, en_nube: true };
+        }
+    } catch (e) {
+        if (e.status === 404) {
+            if (p.en_nube) {
+                // Ya existía en la nube y desapareció = otro dispositivo la cobró o borró. NO resucitar.
+                idsParaBorrarLocal.push(idTarget);
+            } else {
+                // Es una pausa creada 100% offline por primera vez -> crearla en la nube
+                try {
+                    await pb.collection("pausadas").create(payload, { requestKey: null });
+                    p.sync_pendiente = false;
+                    p.en_nube = true;
+                } catch (errCreate) {
+                    console.warn("⚠️ No se pudo crear pausada pendiente:", errCreate);
+                }
+            }
         }
     }
-    localStorage.setItem("pos_pausadas_v6", JSON.stringify(pausadas));
+}
+
+// Limpiamos localmente las que otro equipo ya había cobrado/eliminado
+if (idsParaBorrarLocal.length > 0) {
+    pausadas = pausadas.filter(p => !idsParaBorrarLocal.includes(String(p.id)));
+    if (window.dbLocal && dbLocal.pausadas) {
+        idsParaBorrarLocal.forEach(id => dbLocal.pausadas.delete(id).catch(() => {}));
+    }
+}
+
+localStorage.setItem("pos_pausadas_v6", JSON.stringify(pausadas));
+
 
     // 2. Sincronizar COMPRAS pausadas hacia PocketBase (misma protección)
     let zombiesCompras = JSON.parse(localStorage.getItem('pos_zombies_compras_pausadas') || '[]');
