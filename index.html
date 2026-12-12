@@ -1171,11 +1171,33 @@ body {
 
 
 <div id="modalImport" class="modal">
-    <div class="modal-content" style="width:650px">
+    <div class="modal-content" style="width:720px; max-width:95vw;">
         <h3 style="margin-top:0; color:var(--p);">📥 Importar Productos Masivamente</h3>
-        <p style="font-size:13px; color:#666; margin-top:-5px;">Selecciona las celdas en tu Excel, cópialas (Ctrl+C) y pégalas (Ctrl+V) en el recuadro de abajo. <br><b style="color:var(--danger)">IMPORTANTE:</b> Las columnas deben estar en este orden:</p>
-       <div style="background:#fff3cd; padding:10px; border-radius:8px; font-size:11px; font-weight:bold; color:#856404; margin-bottom:15px; text-align:center; border: 1px solid #ffeeba;">CÓDIGO | NOMBRE | DEPARTAMENTO | TIPO | COSTO | P. VENTA | P. MAYOREO | MIN. MAYOREO | % GANANCIA</div>
-        <textarea id="import_data" rows="10" placeholder="Pega aquí los datos desde Excel..." style="white-space: pre; overflow-wrap: normal; overflow-x: scroll; background:#f8f9fa; border:2px dashed #ccc; font-family:monospace; font-size:12px;"></textarea>
+        <p style="font-size:13px; color:#666; margin-top:-5px;">
+            Copia las celdas desde tu Excel (Ctrl+C) y pégalas abajo (Ctrl+V). Luego indica qué representa cada columna.
+        </p>
+
+        <!-- Selector de Sucursal (solo afecta si mapeas la columna Inventario) -->
+        <div style="display:flex; align-items:center; justify-content:space-between; background:#f1f5f9; padding:8px 12px; border-radius:8px; margin-bottom:10px; font-size:12px;">
+            <span><b>🏢 Sucursal destino</b> (si incluyes inventario):</span>
+            <select id="import_sucursal" style="padding:4px 8px; border-radius:6px; border:1px solid #ccc; font-weight:bold;">
+                
+            </select>
+        </div>
+
+        <!-- Mapeo Dinámico de Columnas (se ajusta solo al pegar) -->
+        <div id="contenedor_mapeo" style="background:#fff3cd; padding:10px; border-radius:8px; margin-bottom:12px; border:1px solid #ffeeba;">
+            <div style="font-size:11px; font-weight:bold; color:#856404; margin-bottom:6px; display:flex; justify-content:space-between;">
+                <span>⚙️ CONFIGURA EL ORDEN DE TUS COLUMNAS:</span>
+                <span id="col_detectadas_info">Pega tus datos para detectar columnas</span>
+            </div>
+            <div id="mapeo_grid" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(125px, 1fr)); gap:6px;">
+                <!-- Se llena automáticamente con JS -->
+            </div>
+        </div>
+
+        <textarea id="import_data" rows="9" oninput="detectarColumnasImportacion()" placeholder="Pega aquí los datos desde Excel (Ctrl+V)..." style="width:100%; box-sizing:border-box; white-space: pre; overflow-wrap: normal; overflow-x: scroll; background:#f8f9fa; border:2px dashed #ccc; font-family:monospace; font-size:12px; padding:8px; border-radius:8px;"></textarea>
+        
         <div style="display: flex; gap: 10px; margin-top: 15px;">
             <button class="btn-final" style="background:#eee; color:#333; flex: 1;" onclick="cerrarModales()">CANCELAR</button>
             <button class="btn-final" style="background:var(--s); flex: 1;" onclick="procesarImportacion()">✅ GUARDAR EN CATÁLOGO</button>
@@ -2689,6 +2711,6 @@ body {
 
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
-<script src="app.js?v=29"></script>
+<script src="app.dev.js?v=29"></script>
 </body>
 </html>

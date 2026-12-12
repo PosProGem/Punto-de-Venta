@@ -3417,35 +3417,432 @@ async function eliminarProductoDesdeEdicion() {
     if (typeof renderTablaInventario === 'function') renderTablaInventario();
     if (typeof filtrarInventario === 'function') filtrarInventario();
 }
-function procesarImportacion() {
-    let text = document.getElementById('import_data').value.trim();
-    if(!text) return alert("⚠️ Pega los datos primero.");
-    let filas = text.split('\n'); let countNuevos = 0; let countActualizados = 0;
-    for(let i = 0; i < filas.length; i++) {
-        let cols = filas[i].split('\t'); 
-        if(cols.length >= 2) { 
-            let cod = cols[0].trim();
-            if(cod !== "" && cod.toLowerCase() !== "código" && cod.toLowerCase() !== "codigo") { 
-                if(!inv[cod]) { inv[cod] = { stock: {}, comp: [], sold_without_stock: {} }; countNuevos++; } 
-                else { countActualizados++; }
-                inv[cod].nom = cols[1] ? cols[1].trim() : "Producto Importado"; 
-                inv[cod].dep = cols[2] ? cols[2].trim() : "General";
-                let tipoRaw = cols[3] ? cols[3].trim().toLowerCase() : "pieza"; 
-                inv[cod].tipo = (tipoRaw === 'granel' || tipoRaw === 'kit') ? tipoRaw : 'pieza';
-                const cleanNum = (val) => val ? parseFloat(String(val).replace(',', '.')) : 0;
-                inv[cod].cos = cleanNum(cols[4]); 
-                inv[cod].pv  = cleanNum(cols[5]); 
-                inv[cod].pm  = cols[6] ? cleanNum(cols[6]) : inv[cod].pv; 
-                inv[cod].md  = parseInt(cols[7]) || 10;
-                inv[cod].gan = cols[8] ? cleanNum(cols[8]) : 30; 
-                if(inv[cod].iva === undefined) inv[cod].iva = 0;
-                db.collection("inventario").doc(cod).set(inv[cod]).catch(e=>console.log(e));
-            }
+//Comienza el Bloque de Importacion Masiva
+// Opciones disponibles para mapear
+const CAMPOS_IMPORT = [
+    { val: "",      label: "🚫 Ignorar" },
+    { val: "cod",   label: "🔑 Código (Req)" },
+    { val: "nom",   label: "📦 Nombre" },
+    { val: "dep",   label: "📁 Departamento" },
+    { val: "tipo",  label: "⚖️ Tipo (pieza/granel)" },
+    { val: "cos",   label: "💵 Costo" },
+    { val: "pv",    label: "🏷️ P. Venta" },
+    { val: "pm",    label: "🏪 P. Mayoreo" },
+    { val: "md",    label: "🔢 Min. Mayoreo" },
+    { val: "gan",   label: "📈 % Ganancia" },
+    { val: "iva",   label: "🧾 % IVA" },
+    { val: "stock", label: "📊 Inventario (Stock)" }
+];
+
+const ORDEN_DEFAULT = ["cod", "nom", "dep", "tipo", "cos", "pv", "pm", "md", "gan", "stock"];
+
+// 1. Carga tus sucursales oficiales y selecciona la sucursal activa del POS
+function cargarSucursalesEnImportacion() {
+    const selImport = document.getElementById('import_sucursal');
+    if (!selImport) return;
+
+    const actual = window.sucursalActual
+        || localStorage.getItem('pos_sucursal_actual')
+        || localStorage.getItem('pos_sucursal_v1')
+        || localStorage.getItem('pos_sucursal');
+
+    let sucursales = [];
+    try {
+        const guardadas = JSON.parse(localStorage.getItem('pos_lista_sucursales') || '[]');
+        if (Array.isArray(guardadas)) sucursales = guardadas.filter(Boolean);
+    } catch (_) {}
+
+    if (sucursales.length === 0) {
+        const uiSuc = document.getElementById('ui_sucursal');
+        if (uiSuc) {
+            sucursales = Array.from(uiSuc.options)
+                .map(o => o.value)
+                .filter(v => v && v.toLowerCase() !== 'todas');
         }
     }
-    renderI(); cerrarModales(); document.getElementById('import_data').value = ''; 
-    alert(`✅ Importación exitosa.\n\nNuevos: ${countNuevos}\nActualizados: ${countActualizados}`);
+
+    if (actual && !sucursales.includes(actual)) sucursales.unshift(actual);
+    if (sucursales.length === 0) sucursales = ['Principal'];
+
+    selImport.innerHTML = sucursales
+        .map(suc => `<option value="${suc}">${suc}</option>`)
+        .join('');
+
+    if (actual) selImport.value = actual;
 }
+
+// 2. Detecta columnas al pegar sin borrar las que el usuario marcó como "Ignorar"
+function detectarColumnasImportacion() {
+    cargarSucursalesEnImportacion();
+
+    const text = document.getElementById('import_data')?.value.trim() || '';
+    const grid = document.getElementById('mapeo_grid');
+    const info = document.getElementById('col_detectadas_info');
+    if (!grid || !info) return;
+
+    const prevSelections = {};
+    grid.querySelectorAll('select').forEach((sel, i) => {
+        prevSelections[i] = sel.value;
+    });
+
+    const primeraFila = text ? text.split('\n')[0].split('\t') : [];
+    const numCols = Math.max(primeraFila.length, text ? 1 : 9);
+
+    info.textContent = text ? `${primeraFila.length} columna(s) detectada(s)` : 'Orden sugerido por defecto';
+
+    let html = '';
+    for (let i = 0; i < numCols; i++) {
+        const valorEjemplo = primeraFila[i] ? primeraFila[i].trim().substring(0, 14) : `Columna ${i + 1}`;
+        const yaElegido = Object.prototype.hasOwnProperty.call(prevSelections, i);
+
+        let sugerido = yaElegido ? prevSelections[i] : (ORDEN_DEFAULT[i] || '');
+        if (!yaElegido && primeraFila[i]) {
+            const h = primeraFila[i].toLowerCase().trim();
+            if (h.includes('cod') || h.includes('sku') || h.includes('clave')) sugerido = 'cod';
+            else if (h.includes('nom') || h.includes('desc') || h.includes('prod')) sugerido = 'nom';
+            else if (h.includes('dep') || h.includes('cat') || h.includes('fam')) sugerido = 'dep';
+            else if (h.includes('cost')) sugerido = 'cos';
+            else if (h.includes('may')) sugerido = 'pm';
+            else if (h.includes('vent') || h.includes('prec') || h.includes('pvp')) sugerido = 'pv';
+            else if (h.includes('inv') || h.includes('stock') || h.includes('exist') || h.includes('cant')) sugerido = 'stock';
+        }
+
+        const optionsHtml = CAMPOS_IMPORT.map(c =>
+            `<option value="${c.val}" ${c.val === sugerido ? 'selected' : ''}>${c.label}</option>`
+        ).join('');
+
+        html += `
+            <div style="background:#fff; padding:4px 6px; border-radius:6px; border:1px solid #e6dbb9;">
+                <div style="font-size:10px; color:#666; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${valorEjemplo}">
+                    <b>Col ${i + 1}:</b> ${valorEjemplo}
+                </div>
+                <select class="col-map-select" data-col="${i}" style="width:100%; font-size:11px; padding:2px; margin-top:2px; border:1px solid #ccc; border-radius:4px; font-weight:bold;">
+                    ${optionsHtml}
+                </select>
+            </div>
+        `;
+    }
+    grid.innerHTML = html;
+}
+
+// 3. Sincronizar sucursal al abrir #modalImport (compatible con position: fixed) y al cambiar #ui_sucursal
+document.addEventListener('DOMContentLoaded', () => {
+    detectarColumnasImportacion();
+
+    const modalImportEl = document.getElementById('modalImport');
+    if (modalImportEl) {
+        const observerModal = new MutationObserver(() => {
+            if (window.getComputedStyle(modalImportEl).display !== 'none') {
+                cargarSucursalesEnImportacion();
+            }
+        });
+        observerModal.observe(modalImportEl, { attributes: true, attributeFilter: ['style', 'class'] });
+    }
+
+    const uiSuc = document.getElementById('ui_sucursal');
+    if (uiSuc) {
+        uiSuc.addEventListener('change', () => setTimeout(cargarSucursalesEnImportacion, 50));
+    }
+});
+
+// 4. Importación masiva a RAM + IndexedDB + PocketBase + Kardex ("CARGA INICIAL")
+async function procesarImportacion() {
+    const textarea = document.getElementById('import_data');
+    const text = textarea ? textarea.value.trim() : '';
+    if (!text) return alert("⚠️ Pega los datos primero.");
+
+    const negocioId = pb?.authStore?.model?.negocio_id || localStorage.getItem('pos_negocio_id_saas');
+    if (!negocioId) return alert("⚠️ No se detectó sesión activa de negocio.");
+
+    const mapa = {};
+    let tieneCodigo = false;
+    document.querySelectorAll('.col-map-select').forEach(sel => {
+        const colIdx = parseInt(sel.dataset.col, 10);
+        if (sel.value) {
+            mapa[colIdx] = sel.value;
+            if (sel.value === 'cod') tieneCodigo = true;
+        }
+    });
+
+    if (!tieneCodigo) {
+        return alert("⚠️ Debes asignar al menos una columna como '🔑 Código (Req)'.");
+    }
+
+    const sucursalDestino = document.getElementById('import_sucursal')?.value
+        || window.sucursalActual
+        || localStorage.getItem('pos_sucursal_actual')
+        || 'Principal';
+
+    const cajeroActivo = document.getElementById('login_user')?.value
+        || window.cajeroActual
+        || pb?.authStore?.model?.nombrePersonal
+        || 'Admin';
+
+    const cleanNum = (val) => {
+        if (val === undefined || val === null || String(val).trim() === '') return null;
+        let limpio = String(val).replace(/[$\s]/g, '');
+        if (limpio.includes(',') && limpio.includes('.')) {
+            limpio = limpio.replace(/,/g, '');
+        } else {
+            limpio = limpio.replace(',', '.');
+        }
+        const n = parseFloat(limpio);
+        return isNaN(n) ? null : n;
+    };
+
+    const headersIgnorar = ['código', 'codigo', 'sku', 'clave', 'cod'];
+    const filas = text.split('\n');
+    const ahoraMs = Date.now();
+    const ahoraDate = new Date();
+    const fechaStr = `${ahoraDate.getFullYear()}-${String(ahoraDate.getMonth() + 1).padStart(2, '0')}-${String(ahoraDate.getDate()).padStart(2, '0')}`;
+    const horaStr = `${ahoraDate.getHours()}:${String(ahoraDate.getMinutes()).padStart(2, '0')}:${String(ahoraDate.getSeconds()).padStart(2, '0')}`;
+
+    let countNuevos = 0;
+    let countActualizados = 0;
+    const productosAProcesar = [];
+    const movimientosKardex = [];
+
+    for (let i = 0; i < filas.length; i++) {
+        if (!filas[i].trim()) continue;
+        const cols = filas[i].split('\t');
+
+        const d = {};
+        for (const [colIdx, campo] of Object.entries(mapa)) {
+            if (cols[colIdx] !== undefined) {
+                d[campo] = cols[colIdx].trim();
+            }
+        }
+
+        const cod = d.cod;
+        if (!cod || headersIgnorar.includes(cod.toLowerCase())) continue;
+
+        const esNuevo = !inv[cod];
+        const rawPrev = (!esNuevo && inv[cod].stock && typeof inv[cod].stock === 'object')
+            ? inv[cod].stock[sucursalDestino]
+            : 0;
+        const stockAntes = Number(rawPrev) || 0;
+
+        if (esNuevo) {
+            inv[cod] = {
+                id: cod,
+                cod: cod,
+                nom: 'Producto Importado',
+                dep: 'General',
+                tipo: 'pieza',
+                cos: 0,
+                cos_promedio: 0,
+                pv: 0,
+                pm: 0,
+                pm2: 0,
+                md: 10,
+                md2: 24,
+                gan: 0,
+                iva: 0,
+                can: 0,
+                negocio_id: negocioId,
+                inv_sucursales: {},
+                stock: {},
+                comp: [],
+                sold_without_stock: {},
+                updatedAt: ahoraMs
+            };
+            countNuevos++;
+        } else {
+            inv[cod].id = cod;
+            inv[cod].cod = cod;
+            inv[cod].negocio_id = negocioId;
+            inv[cod].updatedAt = ahoraMs;
+            countActualizados++;
+        }
+
+        if (d.nom) inv[cod].nom = d.nom;
+        if (d.dep) inv[cod].dep = d.dep;
+
+        if (d.tipo) {
+            const tipoRaw = d.tipo.toLowerCase();
+            inv[cod].tipo = (tipoRaw === 'granel' || tipoRaw === 'kit') ? tipoRaw : 'pieza';
+        }
+
+        if (d.cos !== undefined) {
+            const val = cleanNum(d.cos);
+            if (val !== null) {
+                inv[cod].cos = val;
+                if (esNuevo || !inv[cod].cos_promedio) inv[cod].cos_promedio = val;
+            }
+        }
+
+        if (d.pv !== undefined) {
+            const val = cleanNum(d.pv);
+            if (val !== null) {
+                inv[cod].pv = val;
+                if (esNuevo && d.pm === undefined) inv[cod].pm = val;
+            }
+        }
+
+        if (d.pm !== undefined) {
+            const val = cleanNum(d.pm);
+            if (val !== null) inv[cod].pm = val;
+        }
+
+        if (d.md !== undefined) {
+            const val = cleanNum(d.md);
+            if (val !== null) inv[cod].md = parseInt(val, 10) || 10;
+        }
+
+        if (d.gan !== undefined) {
+            const val = cleanNum(d.gan);
+            if (val !== null) inv[cod].gan = val;
+        } else if (esNuevo && inv[cod].cos > 0 && inv[cod].pv > 0) {
+            inv[cod].gan = Number((((inv[cod].pv - inv[cod].cos) / inv[cod].cos) * 100).toFixed(2));
+        }
+
+        if (d.iva !== undefined) {
+            const val = cleanNum(d.iva);
+            if (val !== null) inv[cod].iva = val;
+        }
+
+        // Aplicar existencia en la sucursal elegida y generar movimiento en Kardex
+        if (d.stock !== undefined) {
+            const cant = cleanNum(d.stock);
+            if (cant !== null) {
+                if (!inv[cod].stock || typeof inv[cod].stock !== 'object') inv[cod].stock = {};
+                inv[cod].stock[sucursalDestino] = cant;
+
+                const diferencia = Number((cant - stockAntes).toFixed(4));
+                if (diferencia !== 0 || esNuevo) {
+                    movimientosKardex.push({
+                        id: `${ahoraMs}_${i}`,
+                        fecha: fechaStr,
+                        hora: horaStr,
+                        tipo: 'CARGA INICIAL',
+                        codigo: cod,
+                        nombre: inv[cod].nom,
+                        cantidad: diferencia,
+                        costo: inv[cod].cos || 0,
+                        precio: inv[cod].pv || 0,
+                        stock_antes: stockAntes,
+                        stock_despues: cant,
+                        sucursal: sucursalDestino,
+                        cajero: cajeroActivo
+                    });
+                }
+            }
+        }
+
+        productosAProcesar.push(inv[cod]);
+    }
+
+    if (productosAProcesar.length === 0) {
+        return alert("⚠️ No se encontraron filas válidas para importar.");
+    }
+
+    const btnGuardar = document.querySelector('#modalImport button[onclick*="procesarImportacion"]');
+    const textoOriginalBtn = btnGuardar ? btnGuardar.innerHTML : '';
+    if (btnGuardar) btnGuardar.disabled = true;
+
+    let fallidosPB = 0;
+    const TAM_LOTE = 15;
+
+    try {
+        // 5. Respaldo inmediato en IndexedDB (`dbLocal`)
+        if (typeof dbLocal !== 'undefined') {
+            if (dbLocal.productos) await dbLocal.productos.bulkPut(productosAProcesar);
+            if (dbLocal.kardex && movimientosKardex.length > 0) {
+                await dbLocal.kardex.bulkPut(movimientosKardex);
+            }
+        }
+
+        // 6. Sincronización a PocketBase (`inventario`) en lotes de 15
+        for (let i = 0; i < productosAProcesar.length; i += TAM_LOTE) {
+            const lote = productosAProcesar.slice(i, i + TAM_LOTE);
+            if (btnGuardar) {
+                btnGuardar.innerHTML = `⏳ Guardando inventario (${Math.min(i + TAM_LOTE, productosAProcesar.length)}/${productosAProcesar.length})...`;
+            }
+
+            await Promise.allSettled(lote.map(async (prod) => {
+                const { pb_id, sync_pendiente, ...resto } = prod;
+                const dataLimpia = typeof limpiarProductoParaNube === 'function'
+                    ? limpiarProductoParaNube(resto)
+                    : resto;
+
+                const payload = {
+                    negocio_id: negocioId,
+                    doc_id: prod.cod,
+                    data: dataLimpia
+                };
+
+                try {
+                    if (pb_id) {
+                        await pb.collection('inventario').update(pb_id, payload, { requestKey: null });
+                    } else {
+                        const creado = await pb.collection('inventario').create(payload, { requestKey: null });
+                        prod.pb_id = creado.id;
+                    }
+                    delete prod.sync_pendiente;
+                } catch (_) {
+                    try {
+                        const codEsc = String(prod.cod).replace(/"/g, '\\"');
+                        const existente = await pb.collection('inventario').getFirstListItem(
+                            `negocio_id = "${negocioId}" && doc_id = "${codEsc}"`,
+                            { requestKey: null }
+                        );
+                        await pb.collection('inventario').update(existente.id, payload, { requestKey: null });
+                        prod.pb_id = existente.id;
+                        delete prod.sync_pendiente;
+                    } catch (_) {
+                        prod.sync_pendiente = true;
+                        fallidosPB++;
+                    }
+                }
+            }));
+        }
+
+        // 7. Sincronización de movimientos `CARGA INICIAL` a PocketBase (`kardex`)
+        for (let i = 0; i < movimientosKardex.length; i += TAM_LOTE) {
+            const loteK = movimientosKardex.slice(i, i + TAM_LOTE);
+            if (btnGuardar) {
+                btnGuardar.innerHTML = `📊 Registrando Kardex (${Math.min(i + TAM_LOTE, movimientosKardex.length)}/${movimientosKardex.length})...`;
+            }
+
+            await Promise.allSettled(loteK.map(mov =>
+                pb.collection('kardex').create({
+                    negocio_id: negocioId,
+                    doc_id: mov.id,
+                    stock_antes: mov.stock_antes,
+                    stock_despues: mov.stock_despues,
+                    data: mov
+                }, { requestKey: null })
+            ));
+        }
+
+        // Guardar `pb_id` obtenidos en IndexedDB
+        if (typeof dbLocal !== 'undefined' && dbLocal.productos) {
+            await dbLocal.productos.bulkPut(productosAProcesar);
+        }
+
+        if (typeof renderI === 'function') renderI();
+        if (typeof cargarKardexLocal === 'function') await cargarKardexLocal();
+        if (typeof cargarHistorialKardex === 'function') cargarHistorialKardex();
+        if (typeof cerrarModales === 'function') cerrarModales();
+
+        if (textarea) textarea.value = '';
+        detectarColumnasImportacion();
+
+        alert(
+            `✅ Importación completada en [${sucursalDestino}].\n\n` +
+            `• Nuevos: ${countNuevos}\n` +
+            `• Actualizados: ${countActualizados}\n` +
+            `• Registros en Kardex (CARGA INICIAL): ${movimientosKardex.length}` +
+            (fallidosPB > 0 ? `\n⚠️ ${fallidosPB} producto(s) quedaron marcados como sync_pendiente.` : '')
+        );
+    } finally {
+        if (btnGuardar) {
+            btnGuardar.disabled = false;
+            btnGuardar.innerHTML = textoOriginalBtn || '✅ GUARDAR EN CATÁLOGO';
+        }
+    }
+}  
+//Termina el bloque de importacion masiva
 
 // ====================================================================
 // === MÓDULO DE VENTAS (V-TAB) ===
