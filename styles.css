@@ -246,9 +246,81 @@ tbody tr { height: auto !important; }
 /* 💻 AJUSTES PARA COMPUTADORA (Crio-genico)               */
 /* ======================================================= */
 @media (min-width: 769px) {
-    body.bloquear-scroll { overflow: hidden !important; }
+    body.bloquear-scroll {
+        overflow-y: auto !important;
+        overflow-x: hidden !important;
+        height: auto !important;
+        min-height: 100vh !important;
+    }
+}
+/* =================================================================== */
+/* ✨ SCROLLBARS MODERNOS (PESTAÑAS INVISIBLES + VERTICAL ULTRA SUTIL) */
+/* =================================================================== */
+
+/* 1. Barra superior de pestañas (.tab) y carruseles: 100% invisibles */
+.tab,
+.tab.no-print,
+.carrusel-movil {
+    scrollbar-width: none !important;
+    -ms-overflow-style: none !important;
 }
 
+.tab::-webkit-scrollbar,
+.tab.no-print::-webkit-scrollbar,
+.carrusel-movil::-webkit-scrollbar {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+}
+
+/* 2. Resto del sistema (orilla y tablas): línea moderna ultra fina (4px) */
+html, body, div:not(.tab):not(.carrusel-movil), section, table, ul {
+    scrollbar-width: auto !important;
+    scrollbar-color: auto !important;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+div:not(.tab):not(.carrusel-movil)::-webkit-scrollbar,
+section::-webkit-scrollbar,
+table::-webkit-scrollbar {
+    width: 4px !important;
+    height: 4px !important;
+}
+
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track,
+div:not(.tab):not(.carrusel-movil)::-webkit-scrollbar-track,
+section::-webkit-scrollbar-track,
+table::-webkit-scrollbar-track {
+    background: transparent !important;
+}
+
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb,
+div:not(.tab):not(.carrusel-movil)::-webkit-scrollbar-thumb,
+section::-webkit-scrollbar-thumb,
+table::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.28) !important;
+    border-radius: 999px !important;
+}
+
+html::-webkit-scrollbar-thumb:hover,
+body::-webkit-scrollbar-thumb:hover,
+div:not(.tab):not(.carrusel-movil)::-webkit-scrollbar-thumb:hover,
+section::-webkit-scrollbar-thumb:hover,
+table::-webkit-scrollbar-thumb:hover {
+    background: rgba(37, 99, 235, 0.65) !important;
+}
+
+html::-webkit-scrollbar-button,
+body::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button,
+*::-webkit-scrollbar-corner {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+}
 /* ======================================================= */
 /* 📱 AJUSTES RESPONSIVOS (TABLETS Y CELULARES)            */
 /* ======================================================= */
@@ -1400,4 +1472,299 @@ details.ayuda-nativa > div {
     .carrusel-wrapper:hover::after {
         opacity: 0.92;
     }
+}
+/* Evita que la marca de agua del carrito se duplique al crecer el alto */
+#carV, #carC, .tabla-ventas, .carrito-body, [class*="watermark"], [class*="marca-agua"] {
+    background-repeat: no-repeat !important;
+    background-position: center center !important;
+}
+/* Mantiene la marca de agua original en ::after sin repetirse hacia abajo */
+.panel-izq::after {
+    background-repeat: no-repeat !important;
+    background-position: center center !important;
+}
+/* =================================================================== */
+/* 🎨 DISEÑO UNIFICADO POS: MARCO AZUL, TARJETAS Y RESPONSIVE          */
+/* =================================================================== */
+
+/* 1. Marco azul exterior y lienzo gris */
+html {
+    background-color: #0d6efd !important;
+    padding: 3px !important;
+    box-sizing: border-box !important;
+}
+
+body {
+    background-color: #edf2f7 !important;
+    margin: 0 !important;
+    min-height: calc(100vh - 6px) !important;
+    border-radius: 4px !important;
+    box-sizing: border-box !important;
+}
+
+.tabcontent,
+*:has(> .panel-izq) {
+    background-color: #edf2f7 !important;
+}
+
+/* 2. Barra de pestañas y banner de promociones */
+.tab,
+.tab.no-print {
+    background: #ffffff !important;
+    border-bottom: 1px solid #d8e0ea !important;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
+    padding: 0 8px !important;
+    border-radius: 6px !important;
+}
+
+.tab + div:not(.tabcontent),
+.tab.no-print + div:not(.tabcontent) {
+    border-radius: 5px !important;
+    overflow: hidden !important;
+}
+
+/* 3. Tarjetas principales y tabla del carrito */
+.panel-izq,
+.panel-der {
+    border-radius: 6px !important;
+    border: 1px solid #d8e0ea !important;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05) !important;
+    overflow: hidden !important;
+    box-sizing: border-box !important;
+}
+
+.panel-izq > div:first-child {
+    border-radius: 5px !important;
+    border: 1px solid #d8e0ea !important;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.03) !important;
+}
+
+.carrusel-movil {
+    border-top: 1px solid #f1f5f9 !important;
+}
+
+.panel-izq table {
+    border-collapse: separate !important;
+    border-spacing: 0 !important;
+    border-radius: 5px !important;
+    overflow: hidden !important;
+    border: 1px solid #d8e0ea !important;
+}
+
+.panel-izq table thead th {
+    background: #f8fafc !important;
+    border-bottom: 1px solid #e2e8f0 !important;
+    padding: 10px 12px !important;
+}
+
+/* 4. Ajustes de escritorio (PC) */
+@media (min-width: 769px) {
+    .tab,
+    .tab.no-print {
+        margin-bottom: 5px !important;
+    }
+
+    *:has(> .panel-izq) {
+        display: flex !important;
+        gap: 6px !important;
+        padding: 5px 6px !important;
+        box-sizing: border-box !important;
+    }
+
+    *:has(> .panel-izq) > .panel-izq {
+        flex: 1 1 68% !important;
+        width: auto !important;
+        min-width: 0 !important;
+        padding: 7px !important;
+    }
+
+    *:has(> .panel-izq) > .panel-der {
+        flex: 0 0 31% !important;
+        width: auto !important;
+        min-width: 290px !important;
+    }
+
+    .panel-izq > div:first-child {
+        margin-bottom: 6px !important;
+        padding: 7px !important;
+    }
+
+    .carrusel-movil {
+        margin-top: 6px !important;
+        padding-top: 6px !important;
+        gap: 5px !important;
+    }
+}
+
+/* 5. Ajustes compactos para celular */
+@media (max-width: 768px) {
+    body {
+        padding: 0 !important;
+        overflow-x: hidden !important;
+    }
+
+    .tabcontent {
+        padding: 2px !important;
+        margin: 0 !important;
+    }
+
+    .tab,
+    .tab.no-print {
+        margin: 0 0 2px 0 !important;
+        padding: 0 2px !important;
+    }
+
+    .tab + div:not(.tabcontent),
+    .tab.no-print + div:not(.tabcontent) {
+        margin: 0 2px 2px 2px !important;
+        border-radius: 4px !important;
+    }
+
+    *:has(> .panel-izq) {
+        padding: 0 !important;
+        margin: 0 !important;
+        gap: 3px !important;
+    }
+
+    .panel-izq,
+    .panel-der {
+        width: 100% !important;
+        max-width: 100% !important;
+        margin-left: 0 !important;
+        margin-right: 0 !important;
+        padding: 4px 3px !important;
+        border-radius: 4px !important;
+    }
+
+    .panel-izq {
+        overflow-x: hidden !important;
+    }
+
+    .panel-izq > div:first-child,
+    .panel-izq > div:first-child > div {
+        padding-left: 4px !important;
+        padding-right: 4px !important;
+        margin-left: 0 !important;
+        margin-right: 0 !important;
+    }
+
+    .panel-izq > div:first-child {
+        padding-top: 4px !important;
+        padding-bottom: 4px !important;
+        margin-bottom: 4px !important;
+        border-radius: 4px !important;
+    }
+
+    .carrusel-movil {
+        margin-top: 4px !important;
+        padding-top: 4px !important;
+        gap: 4px !important;
+    }
+
+    .panel-izq table {
+        table-layout: fixed !important;
+        width: 100% !important;
+        margin: 0 !important;
+        border-radius: 4px !important;
+    }
+
+    .panel-izq table thead th,
+    .panel-izq table tbody td {
+        padding: 6px 3px !important;
+        font-size: 11px !important;
+    }
+
+    .panel-izq table input {
+        width: 100% !important;
+        max-width: 62px !important;
+        min-width: 0 !important;
+        padding: 4px 3px !important;
+        font-size: 12px !important;
+        box-sizing: border-box !important;
+    }
+}
+/* =================================================================== */
+/* ✅ SCROLL EN VENTAS/COMPRAS + MARCA DE AGUA + PANEL DERECHO INTACTO */
+/* =================================================================== */
+html,
+body {
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+}
+
+.tabcontent {
+    overflow: visible !important;
+    height: auto !important;
+}
+
+/* Escritorio (PC) */
+@media (min-width: 769px) {
+    *:has(> .panel-izq) > .panel-izq {
+        display: block !important;
+        height: calc(100vh - 88px) !important;
+        max-height: calc(100vh - 88px) !important;
+        min-height: 500px !important;
+        overflow-x: hidden !important;
+        overflow-y: auto !important;
+    }
+
+    /* Conserva su display:flex original para no desalinear el total ni el botón Cobrar */
+    *:has(> .panel-izq) > .panel-der {
+        height: calc(100vh - 88px) !important;
+        max-height: calc(100vh - 88px) !important;
+        min-height: 500px !important;
+        overflow-x: hidden !important;
+        overflow-y: auto !important;
+    }
+
+    /* Mantiene el alto grande para la marca de agua y crece al agregar productos */
+    .panel-izq div:has(> table) {
+        display: block !important;
+        width: 100% !important;
+        min-height: calc(100vh - 235px) !important;
+        height: auto !important;
+        max-height: none !important;
+        overflow-x: hidden !important;
+        overflow-y: visible !important;
+    }
+}
+
+/* Celular */
+@media (max-width: 768px) {
+    .panel-izq {
+        display: block !important;
+        height: auto !important;
+        max-height: none !important;
+        overflow-x: hidden !important;
+        overflow-y: visible !important;
+    }
+
+    .panel-der {
+        height: auto !important;
+        max-height: none !important;
+        overflow-x: hidden !important;
+        overflow-y: visible !important;
+    }
+
+    .panel-izq div:has(> table) {
+        width: 100% !important;
+        min-height: 240px !important;
+        height: auto !important;
+        max-height: none !important;
+        overflow-x: auto !important;
+        overflow-y: visible !important;
+    }
+}
+
+/* Barras de desplazamiento sutiles (4px) */
+.panel-izq::-webkit-scrollbar,
+.panel-der::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+}
+
+.panel-izq::-webkit-scrollbar-thumb,
+.panel-der::-webkit-scrollbar-thumb {
+    background: rgba(100, 116, 139, 0.35);
+    border-radius: 4px;
 }

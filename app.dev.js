@@ -777,8 +777,164 @@ if (typeof pb !== 'undefined') {
         }
     }).catch(err => console.log("Error socket", err));
 }
+window.recalcularKardexCalculadoLocal = async function(codigoFiltro = null, sucursalFiltro = null) {
+    if (window._recalculandoKardex) return;
+    if (!navigator.onLine || typeof pb === 'undefined' || !window.dbLocal?.kardex) return;
 
+    const negocioId = pb?.authStore?.model?.negocio_id || localStorage.getItem('pos_negocio_id_saas');
+    if (!negocioId) return;
 
+    window._recalculandoKardex = true;
+
+    const obtenerTsExacto = (m) => {
+        if (typeof m.timestamp_ms === 'number' && m.timestamp_ms > 0) return m.timestamp_ms;
+        const idStr = String(m.doc_id || m.id || '');
+        if (/^\d{13}/.test(idStr)) return parseInt(idStr.substring(0, 13), 10);
+        if (m.created) {
+            const t = new Date(m.created).getTime();
+            if (!isNaN(t)) return t;
+        }
+        return Number(m._ts) || 0;
+    };
+
+    try {
+        const locales = await dbLocal.kardex.toArray();
+        const paresARevisar = new Map();
+
+        locales.forEach(k => {
+            if (!k || (!k.calculado_local && !k.origen_calculado_local)) return;
+            const cod = String(k.codigo || '').trim();
+            const suc = String(k.sucursal || '').replace(/📍/g, '').trim();
+            if (!cod || !suc) return;
+            if (codigoFiltro && cod !== String(codigoFiltro).trim()) return;
+            if (sucursalFiltro && suc.toLowerCase() !== String(sucursalFiltro).replace(/📍/g, '').trim().toLowerCase()) return;
+            paresARevisar.set(`${cod}::${suc.toLowerCase()}`, { cod, suc });
+        });
+
+        if (paresARevisar.size === 0) return;
+
+        for (const { cod, suc } of paresARevisar.values()) {
+            const codEsc = cod.replace(/"/g, '\\"');
+            const resPB = await pb.collection('kardex').getList(1, 150, {
+                filter: `negocio_id = "${negocioId}" && data.codigo = "${codEsc}"`,
+                sort: '-created',
+                requestKey: null
+            }).catch(() => ({ items: [] }));
+
+            const mapaMovs = new Map();
+            const sucNorm = suc.toLowerCase();
+
+            (resPB.items || []).forEach(r => {
+                const d = (r.data && typeof r.data === 'object') ? { ...r.data } : { ...r };
+                const docId = String(r.doc_id || d.doc_id || d.id || r.id).trim();
+                if (!docId) return;
+                if (String(d.sucursal || '').replace(/📍/g, '').trim().toLowerCase() !== sucNorm) return;
+                d.id = docId;
+                d.doc_id = docId;
+                d.pb_record_id = r.id;
+                d.created = r.created;
+                mapaMovs.set(docId, d);
+            });
+
+            locales.forEach(loc => {
+                if (String(loc.codigo || '').trim() !== cod) return;
+                if (String(loc.sucursal || '').replace(/📍/g, '').trim().toLowerCase() !== sucNorm) return;
+                const docId = String(loc.doc_id || loc.id).trim();
+                const previo = mapaMovs.get(docId);
+                mapaMovs.set(docId, previo ? { ...previo, ...loc, pb_record_id: previo.pb_record_id } : { ...loc });
+            });
+
+            const cadena = Array.from(mapaMovs.values()).sort((a, b) => obtenerTsExacto(a) - obtenerTsExacto(b));
+            if (cadena.length === 0) continue;
+
+            let stockCorriente = null;
+            let huboCambios = false;
+
+            for (let i = 0; i < cadena.length; i++) {
+                let mov = cadena[i];
+                const cant = parseFloat(mov.cantidad) || 0;
+
+                if (stockCorriente === null) {
+                    if (!mov.calculado_local) {
+                        stockCorriente = parseFloat(mov.stock_despues);
+                        continue;
+                    } else {
+                        stockCorriente = parseFloat(mov.stock_antes) || 0;
+                    }
+                }
+
+                if (mov.calculado_local || mov.origen_calculado_local) {
+                    const nuevoAntes = parseFloat(stockCorriente.toFixed(3));
+                    const nuevoDespues = parseFloat((nuevoAntes + cant).toFixed(3));
+                    const cambioNumeros = Math.abs((parseFloat(mov.stock_antes) || 0) - nuevoAntes) > 0.0001
+                        || Math.abs((parseFloat(mov.stock_despues) || 0) - nuevoDespues) > 0.0001;
+
+                    if (cambioNumeros || mov.calculado_local) {
+                        if (cambioNumeros) {
+                            mov.recalculado_de = `${mov.stock_antes} → ${mov.stock_despues}`;
+                        }
+                        mov.stock_antes = nuevoAntes;
+                        mov.stock_despues = nuevoDespues;
+                        mov.calculado_local = false;
+                        mov.sync_pendiente = false;
+                        huboCambios = true;
+
+                        if (typeof window.preprocesarMovimientoKardex === 'function') {
+                            mov = window.preprocesarMovimientoKardex(mov) || mov;
+                        }
+                        await dbLocal.kardex.put(mov).catch(() => {});
+
+                        if (Array.isArray(window.historialKardex)) {
+                            const idxH = window.historialKardex.findIndex(x => String(x.doc_id || x.id) === String(mov.doc_id));
+                            if (idxH !== -1) window.historialKardex[idxH] = mov;
+                        }
+
+                        const { sync_pendiente, pb_record_id, _ts, _txt, _suc, ...limpioPB } = mov;
+                        const payloadK = {
+                            negocio_id: negocioId,
+                            doc_id: mov.doc_id,
+                            stock_antes: nuevoAntes,
+                            stock_despues: nuevoDespues,
+                            data: limpioPB
+                        };
+
+                        if (pb_record_id && pb_record_id.length === 15) {
+                            await pb.collection('kardex').update(pb_record_id, payloadK, { requestKey: null }).catch(() => {});
+                        } else {
+                            await pb.collection('kardex').create(payloadK, { requestKey: null }).catch(() => {});
+                        }
+                    }
+                    stockCorriente = nuevoDespues;
+                } else {
+                    stockCorriente = parseFloat(mov.stock_despues);
+                }
+            }
+
+            if (huboCambios && stockCorriente !== null && window.inv && window.inv[cod]) {
+                if (!window.inv[cod].stock || typeof window.inv[cod].stock !== 'object') window.inv[cod].stock = {};
+                window.inv[cod].stock[suc] = stockCorriente;
+                window.inv[cod].updatedAt = Date.now();
+                window.inv[cod].sync_pendiente = false;
+
+                if (window.dbLocal?.productos) await dbLocal.productos.put(window.inv[cod]).catch(() => {});
+                try { localStorage.setItem("pos_precision_v6", JSON.stringify(window.inv)); } catch (_) {}
+
+                const { pb_id, sync_pendiente, ...restoP } = window.inv[cod];
+                const dataP = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(restoP) : restoP;
+                if (pb_id && pb_id.length === 15) {
+                    await pb.collection('inventario').update(pb_id, { negocio_id: negocioId, doc_id: cod, data: dataP }, { requestKey: null }).catch(() => {});
+                }
+            }
+        }
+
+        if (typeof window.ejecutarFiltradoKardex === 'function') window.ejecutarFiltradoKardex();
+        if (typeof renderI === 'function') renderI();
+    } catch (e) {
+        console.warn("⚠️ Error recalculando Kardex local:", e);
+    } finally {
+        window._recalculandoKardex = false;
+    }
+};
 
 // ====================================================================
 // 🧠 CEREBRO DE PRONÓSTICO Y RENTABILIDAD (CON ESCUDO DE MEMORIA)
@@ -873,6 +1029,35 @@ window.cargarKardexLocal = async function() {
 setTimeout(() => {
     window.cargarKardexLocal();
 }, 2500);
+(function() {
+    if (typeof window.renderizarFilasKardex !== 'function' || window._badgeKardexActivo) return;
+    window._badgeKardexActivo = true;
+
+    const renderOriginal = window.renderizarFilasKardex;
+    window.renderizarFilasKardex = function(lista) {
+        const res = renderOriginal.apply(this, arguments);
+        const filas = document.querySelectorAll('#kardex-tab tbody tr');
+
+        filas.forEach((tr, idx) => {
+            const mov = Array.isArray(lista) ? lista[idx] : null;
+            if (!mov || !mov.calculado_local) return;
+
+            const celdaMov = tr.cells && tr.cells[2]; // Columna "Movimiento"
+            if (celdaMov && !celdaMov.querySelector('.badge-calculado-local')) {
+                celdaMov.insertAdjacentHTML(
+                    'beforeend',
+                    `<div class="badge-calculado-local" style="margin-top:4px;">
+                        <span style="background:#fff3cd; color:#856404; border:1px solid #ffeeba; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:bold;">
+                            🧮 Calculado local
+                        </span>
+                    </div>`
+                );
+            }
+        });
+
+        return res;
+    };
+})();
 // 2. La fórmula matemática mejorada (Ahora detecta stock en 0 o negativos)
 window.evaluarRiesgoAgotamiento = function(productoId, stockActual) {
     let p = typeof inv !== 'undefined' ? inv[productoId] : null;
@@ -939,37 +1124,21 @@ if (!window.radarInventarioActivo && typeof db !== 'undefined') {
         querySnapshot.docChanges().forEach((change) => { 
             let doc = change.doc;
             
-            // 🛡️ CORRECCIÓN: Extraer el JSON primero para proteger tu código de barras
-            let datosNube = typeof normalizarProducto === 'function' ? normalizarProducto(doc.data()) : doc.data();
-            
-            // El ID absoluto es el código de barras numérico que viene en tu JSON
-            let idLimpio = String(datosNube.id || doc.id).trim();
-
-            if (!idLimpio || idLimpio === 'undefined' || idLimpio === 'null' || idLimpio === '') return;
-
-            if (change.type === "removed") {
-                if (window.inv) delete inv[idLimpio];
-                if (window.dbLocal && dbLocal.productos) {
-                    dbLocal.productos.delete(idLimpio).catch(()=>{});
-                }
-                return;
-            }
-
             datosNube.id = idLimpio; // Fijamos el código 750... permanentemente
 
-            let datosLocales = (window.inv && inv[idLimpio]) 
-                ? (typeof normalizarProducto === 'function' ? normalizarProducto(inv[idLimpio]) : inv[idLimpio]) 
-                : null;
+            const rawLocal = (window.inv && window.inv[idLimpio]) ? window.inv[idLimpio] : null;
+            if (rawLocal) {
+                // 1. No pisar un producto con ventas o devoluciones pendientes de subir
+                if (rawLocal.sync_pendiente === true) return;
 
-            if (datosLocales && datosLocales.updatedAt > datosNube.updatedAt) {
-                datosLocales.stock = datosNube.stock;
-                datosLocales.sold_without_stock = datosNube.sold_without_stock;
-                inv[idLimpio] = datosLocales;
-                actualizadosArray.push(datosLocales);
-            } else {
-                if (window.inv) inv[idLimpio] = datosNube; 
-                actualizadosArray.push(datosNube);
+                // 2. Respetar la versión en RAM si tiene una marca de tiempo más reciente que la nube
+                const tsRAM = Number(rawLocal.updatedAt) || 0;
+                const tsNube = Number(datosNube.updatedAt) || 0;
+                if (tsRAM > tsNube && tsNube > 0) return;
             }
+
+            if (window.inv) inv[idLimpio] = datosNube; 
+            actualizadosArray.push(datosNube);
         });
         
         if (actualizadosArray.length > 0) {
@@ -981,6 +1150,7 @@ if (!window.radarInventarioActivo && typeof db !== 'undefined') {
             }
             
             console.log(`☁️🔄💾 Inventario sincronizado: ${actualizadosArray.length} producto(s) modificado(s).`);
+
 
             if (typeof tabActual !== 'undefined' && tabActual === 'i-tab' && typeof renderI === 'function') {
                 renderI(); 
@@ -1098,12 +1268,20 @@ async function iniciarRadarVentasVeloz() {
                 return data;
             }).filter(v => v && v.id);
 
-            // Guardado progresivo en disco duro (IndexedDB)
-            if (window.dbLocal && dbLocal.ventas && loteProcesado.length > 0) {
-                await dbLocal.ventas.bulkPut(loteProcesado).catch(() => {});
+            // Proteger tickets locales con devoluciones/cambios pendientes (Disco y RAM)
+            const mapaPendientesLocal = {};
+            if (window.dbLocal && dbLocal.ventas) {
+                const pendLocal = await dbLocal.ventas.filter(v => v.sync_pendiente === true).toArray();
+                pendLocal.forEach(v => { mapaPendientesLocal[String(v.id)] = v; });
             }
 
-            todasLasVentas.push(...loteProcesado);
+            const loteSeguro = loteProcesado.filter(v => !mapaPendientesLocal[String(v.id)]);
+            if (window.dbLocal && dbLocal.ventas && loteSeguro.length > 0) {
+                await dbLocal.ventas.bulkPut(loteSeguro).catch(() => {});
+            }
+
+            const loteParaRAM = loteProcesado.map(v => mapaPendientesLocal[String(v.id)] || v);
+            todasLasVentas.push(...loteParaRAM);
             pagina++;
 
             // Pausa de 80ms para ceder CPU al servidor
@@ -1506,6 +1684,26 @@ async function ejecutarFiltradoKardex() {
 
             if (nuevosAgregados > 0) {
                 console.log(`📥 ${nuevosAgregados} movimientos históricos recuperados e integrados.`);
+                if (typeof window.recalcularKardexCalculadoLocal === 'function') {
+                    await window.recalcularKardexCalculadoLocal();
+
+                    // Reconstruir el índice con los stocks ya recalculados
+                    let mapaRecalc = new Map();
+                    (window.historialKardex || []).forEach(k => {
+                        if (k && k.id) mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
+                    });
+                    if (window.dbLocal && dbLocal.kardex) {
+                        try {
+                            let enDiscoRecalc = await dbLocal.kardex.toArray();
+                            enDiscoRecalc.forEach(k => {
+                                if (k && k.id && !mapaRecalc.has(String(k.id))) {
+                                    mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
+                                }
+                            });
+                        } catch (e) {}
+                    }
+                    kardexIndexado = Array.from(mapaRecalc.values());
+                }
             }
         }
     }
@@ -1546,8 +1744,26 @@ async function ejecutarFiltradoKardex() {
     // 4. ORDENAR Y RENDERIZAR
     ultimosResultadosKardex.sort((a, b) => b._ts - a._ts);
     renderizarFilasKardex(ultimosResultadosKardex);
-}
 
+    // 5. ETIQUETA VISUAL PARA MOVIMIENTOS CALCULADOS DESDE MEMORIA LOCAL
+    const filasRenderizadas = tablaCuerpo.querySelectorAll('tr');
+    filasRenderizadas.forEach((tr, idx) => {
+        const mov = ultimosResultadosKardex[idx];
+        if (!mov || !mov.calculado_local) return;
+
+        const celdaMov = tr.cells && tr.cells[2];
+        if (celdaMov && !celdaMov.querySelector('.badge-calculado-local')) {
+            celdaMov.insertAdjacentHTML(
+                'beforeend',
+                `<div class="badge-calculado-local" style="margin-top:4px;">
+                    <span style="background:#fff3cd; color:#856404; border:1px solid #ffeeba; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:bold;">
+                        🧮 Calculado local
+                    </span>
+                </div>`
+            );
+        }
+    });
+}
 function renderizarFilasKardex(resultado) {
     let tablaCuerpo = document.querySelector('#kardex-tab tbody'); 
     if (!tablaCuerpo) return;
@@ -4611,6 +4827,9 @@ window.confirmarVenta = async function(cambioFinal = 0) {
         let sumaEntregada = 0;
         let nombresClientes = [];
         let idVentaNueva = Date.now() + "_" + sucursalActual + "_" + String(Math.floor(Math.random() * 1000000));
+        let miNegocioId = (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id)
+            ? pb.authStore.model.negocio_id
+            : localStorage.getItem('pos_negocio_id_saas');
 
         if (Array.isArray(pagosActuales) && pagosActuales.length > 0) {
             for (let p of pagosActuales) {
@@ -4643,7 +4862,7 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                     let nuevoHistorialCargo = { detalle: "Ticket #" + idVentaNueva, fecha: fechaHoy, hora: horaActual, id_venta: idVentaNueva, monto: montoDeuda, tipo: "Cargo" };
                     c.historial.push(nuevoHistorialCargo);
 
-                    if (typeof pb !== 'undefined') {
+                    if (typeof pb !== 'undefined' && navigator.onLine) {
                         try {
                             let provNube = await pb.collection('clientes').getFirstListItem(`doc_id="${telCliente}"`, { requestKey: null });
                             provNube.data.saldo = parseFloat(((parseFloat(provNube.data.saldo) || 0) + montoDeuda).toFixed(2));
@@ -4678,6 +4897,7 @@ window.confirmarVenta = async function(cambioFinal = 0) {
 
         let suc = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
         let usr = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
+        const esOfflineVenta = !navigator.onLine;
 
         for (let x of carV) { 
             let pOriginal = inv[x.cod] || {}; 
@@ -4697,12 +4917,13 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                 itemsParaDescontar.push({ cod: String(codMaestro), can: cantVendida });
             }
 
+            const ahoraMovMs = Date.now();
             for (let itemA of itemsParaDescontar) {
                 let pLoc = inv[itemA.cod];
                 if (pLoc) {
-                    if (!pLoc.stock) pLoc.stock = {};
-                    pLoc.stock[suc] = (parseFloat(pLoc.stock[suc]) || 0) - itemA.can;
-                    
+                    if (!pLoc.stock || typeof pLoc.stock !== 'object') pLoc.stock = {};
+                    pLoc.stock[suc] = parseFloat(((parseFloat(pLoc.stock[suc]) || 0) - itemA.can).toFixed(3));
+                    pLoc.updatedAt = Date.now();
                     let mesHoy = hoy.slice(0, 7); 
                     if (pLoc.mes_registro !== mesHoy) {
                         pLoc.ventas_mes_anterior = parseFloat(pLoc.ventas_mes_actual) || 0;
@@ -4710,13 +4931,21 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                         pLoc.mes_registro = mesHoy;
                     }
                     pLoc.ventas_mes_actual = (parseFloat(pLoc.ventas_mes_actual) || 0) + parseFloat(itemA.can);
+                    pLoc.updatedAt = ahoraMovMs;
                     pLoc.sync_pendiente = true; 
+
+                    // 💾 Blindaje en disco local (IndexedDB) para que no lo pise ninguna descarga
+                    if (window.dbLocal && dbLocal.productos) {
+                        await dbLocal.productos.put(pLoc).catch(() => {});
+                    }
                 }
             }
             try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch(e) {}
             
             let stockDespues = obtenerStockRealSucursal(pMaestro, suc);
-            if (stockDespues === stockAntes && pOriginal.tipo !== 'kit') stockDespues = stockAntes - cantVendida;
+            if (stockDespues === stockAntes && pOriginal.tipo !== 'kit') {
+                stockDespues = parseFloat((stockAntes - cantVendida).toFixed(3));
+            }
 
             let minM = parseFloat(pMaestro.md) || 10; 
             let minM2 = parseFloat(pMaestro.md2) || 0;
@@ -4774,14 +5003,13 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                 }
             }
 
-           
             let subCobrado = s;
             sumaTotalCobrada += subCobrado;
             let printName = (x.nom || 'Producto').substring(0,15); 
             itemsTicketHtml += `<tr><td>${cantVendida}</td><td>${printName}</td><td style="text-align:right">$${subtotalNormal.toFixed(2)}</td></tr>`;
-            // 👇 AQUÍ AGREGAMOS LA VALIDACIÓN DEL PRECIO MANUAL / DESCUENTO
+
             let diferencia = subtotalNormal - subCobrado;
-            if (diferencia > 0.01) { // Usamos 0.01 para evitar errores de decimales
+            if (diferencia > 0.01) {
                 itemsTicketHtml += `<tr>
                     <td></td>
                     <td style="text-align: right; font-size: 11px; color: #333;">↳ Precio Manual:</td>
@@ -4791,11 +5019,15 @@ window.confirmarVenta = async function(cambioFinal = 0) {
             let costoUnitario = parseFloat(pMaestro.cos || pOriginal.cos || pMaestro.pc || pOriginal.pc || 0);
             detallesParaGuardar.push({ cod: x.cod, nom: x.nom || 'Producto', can: cantVendida, subtotal: subCobrado, pv: precioVentaNormal, costo: costoUnitario, dep: pOriginal.dep || "General" });
             
+            // 📋 REGISTRO EN KÁRDEX (Indexado para búsqueda offline + cola de subida + recálculo)
+            const idKardexVenta = `${ahoraMovMs}_${Math.floor(Math.random() * 1000)}`;
             let regKardex = {
-                id: Date.now() + "_" + Math.floor(Math.random()*1000),
+                id: idKardexVenta,
+                doc_id: idKardexVenta,
+                timestamp_ms: ahoraMovMs,
                 fecha: hoy,
                 hora: horaVenta,
-                codigo: x.cod,
+                codigo: String(codMaestro),
                 nombre: x.nom || 'Producto',
                 tipo: 'VENTA',
                 cantidad: -cantVendida,
@@ -4805,58 +5037,96 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                 costo: costoUnitario,
                 sucursal: suc,
                 cajero: usr,
-                id_venta: idVentaNueva
+                id_venta: idVentaNueva,
+                calculado_local: esOfflineVenta,
+                origen_calculado_local: esOfflineVenta,
+                sync_pendiente: true
             };
 
-            if (typeof window.historialKardex !== 'undefined') window.historialKardex.unshift(regKardex);
-            if (typeof window.kardex !== 'undefined') window.kardex.unshift(regKardex);
+            if (typeof window.preprocesarMovimientoKardex === 'function') {
+                regKardex = window.preprocesarMovimientoKardex(regKardex) || regKardex;
+            }
 
-            if (typeof pb !== 'undefined') {
-                let paqueteKardex = { doc_id: String(regKardex.id), data: regKardex };
+            if (Array.isArray(window.historialKardex)) window.historialKardex.unshift(regKardex);
+            if (Array.isArray(window.kardex)) window.kardex.unshift(regKardex);
+            if (window.dbLocal && dbLocal.kardex) {
+                await dbLocal.kardex.put(regKardex).catch(() => {});
+            }
+            window.kardexIndexado = null;
+
+            if (typeof pb !== 'undefined' && navigator.onLine) {
+                const { sync_pendiente, _ts, _txt, _suc, ...kardexLimpio } = regKardex;
+                let paqueteKardex = {
+                    negocio_id: miNegocioId,
+                    doc_id: idKardexVenta,
+                    stock_antes: stockAntes,
+                    stock_despues: stockDespues,
+                    data: kardexLimpio
+                };
                 pb.collection('kardex').create(paqueteKardex, { requestKey: null })
+                .then(async () => {
+                    regKardex.sync_pendiente = false;
+                    if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(regKardex).catch(() => {});
+                })
                 .catch(e => {
-                    console.error("❌ ERROR KARDEX NUBE:", e.data);
+                    console.warn("⚠️ Kardex guardado offline, pendiente de subir:", e);
                 });
             }
 
-           // 🚀 SUBIDA INMEDIATA A LA NUBE (PROTECCIÓN MULTICAJA / CONDICIÓN DE CARRERA)
+            // 🚀 SUBIDA INMEDIATA DE INVENTARIO A LA NUBE (PROTECCIÓN MULTICAJA)
             for (let itemA of itemsParaDescontar) {
-                if (typeof pb !== 'undefined' && itemA.cod) { 
+                if (typeof pb !== 'undefined' && navigator.onLine && itemA.cod) { 
                     (async () => {
                         try {
-                            let miNegocioId = pb.authStore.model ? pb.authStore.model.negocio_id : localStorage.getItem('pos_negocio_id_saas');
-                            
-                            // 1. Descargamos la versión MÁS RECIENTE de la nube en este milisegundo
-                            let pNube = await pb.collection('inventario').getFirstListItem(`doc_id="${itemA.cod}"`, { requestKey: null }).catch(() => null);
+                            const codEsc = String(itemA.cod).replace(/"/g, '\\"');
+                            const filtroInv = miNegocioId
+                                ? `negocio_id = "${miNegocioId}" && doc_id = "${codEsc}"`
+                                : `doc_id = "${codEsc}"`;
+
+                            let pNube = await pb.collection('inventario').getFirstListItem(filtroInv, { requestKey: null }).catch(() => null);
                             
                             if (pNube) {
-                                // 2. Le restamos a la nube EXACTAMENTE lo que esta caja acaba de vender (Ignorando totales locales)
                                 if (!pNube.data) pNube.data = {};
-                                if (!pNube.data.stock) pNube.data.stock = {};
+                                if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
                                 
-                                pNube.data.stock[suc] = (parseFloat(pNube.data.stock[suc]) || 0) - parseFloat(itemA.can);
+                                pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) - parseFloat(itemA.can)).toFixed(3));
                                 pNube.data.updatedAt = Date.now();
                                 
-                                // 3. Guardamos el nuevo cálculo preciso en la nube
-                                await pb.collection('inventario').update(pNube.id, { data: pNube.data }, { requestKey: null });
+                                let dataInvLimpia = typeof limpiarProductoParaNube === 'function'
+                                    ? limpiarProductoParaNube(pNube.data)
+                                    : pNube.data;
+
+                                await pb.collection('inventario').update(pNube.id, { data: dataInvLimpia }, { requestKey: null });
                                 
-                                // 4. Sincronizamos nuestra memoria local con el resultado oficial de la nube
                                 let pLoc = inv[itemA.cod];
                                 if (pLoc) {
                                     pLoc.stock[suc] = pNube.data.stock[suc];
+                                    pLoc.pb_id = pNube.id;
                                     pLoc.sync_pendiente = false;
+                                    if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
                                     try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch(e){}
                                 }
                             } else {
-                                // Si no existía en la nube, lo creamos subiendo nuestra versión local inicial
                                 let pLoc = inv[itemA.cod];
                                 if (pLoc) {
-                                    await pb.collection('inventario').create({ doc_id: String(itemA.cod), data: pLoc, negocio_id: miNegocioId }, { requestKey: null });
+                                    const { pb_id, sync_pendiente, ...restoLoc } = pLoc;
+                                    let dataCreacion = typeof limpiarProductoParaNube === 'function'
+                                        ? limpiarProductoParaNube(restoLoc)
+                                        : restoLoc;
+                                    let creado = await pb.collection('inventario').create({
+                                        doc_id: String(itemA.cod),
+                                        data: dataCreacion,
+                                        negocio_id: miNegocioId
+                                    }, { requestKey: null });
+                                    pLoc.pb_id = creado.id;
                                     pLoc.sync_pendiente = false;
+                                    if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
                                     try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch(e){}
                                 }
                             }
-                        } catch(e) {}
+                        } catch(e) {
+                            console.warn("⚠️ Stock guardado offline, pendiente de subir:", e);
+                        }
                     })();
                 }
             }
@@ -4892,7 +5162,7 @@ window.confirmarVenta = async function(cambioFinal = 0) {
 
         if (efectivoRealACaja > 0 && typeof window.actualizarAcumuladorSesion === 'function') window.actualizarAcumuladorSesion('venta_efectivo', efectivoRealACaja);
 
-        // 🚀 AQUI ESTA LA CORRECCION (LA FOTOGRAFÍA DE LOS DATOS)
+        // 🚀 FOTOGRAFÍA DE LA VENTA
         let nuevaVenta = { 
             id: idVentaNueva, 
             doc_id: String(idVentaNueva), 
@@ -4904,28 +5174,32 @@ window.confirmarVenta = async function(cambioFinal = 0) {
             total: tot, 
             nom: nomClienteTicket,
             metodo: metodosStr, 
-            pagos: JSON.parse(JSON.stringify(pagosActuales)), // 🛡️ Evita que se vuelva efectivo fantasma
+            pagos: JSON.parse(JSON.stringify(pagosActuales)),
             recibido: totalPagado, 
             cambio: cambioReal,    
             items: carV.map(x => x.nom || '').join(','), 
-            detalles: JSON.parse(JSON.stringify(detallesParaGuardar)), // 🛡️ Protege los productos
+            detalles: JSON.parse(JSON.stringify(detallesParaGuardar)),
             anulada: false,
+            updatedAt: Date.now(),
             sync_pendiente: true 
         };
 
         window.ventas = window.ventas || []; window.ventas.push(nuevaVenta);
-        if (window.dbLocal) dbLocal.ventas.put(nuevaVenta).catch(e => console.error(e));
+        if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(nuevaVenta).catch(e => console.error(e));
 
         // 🚀 GUARDADO EN NUBE POCKETBASE
         if (typeof pb !== 'undefined' && navigator.onLine) {
+            const { sync_pendiente, pb_record_id, ...ventaLimpia } = nuevaVenta;
             let ventaNube = { 
+                negocio_id: miNegocioId,
                 doc_id: String(idVentaNueva), 
-                data: nuevaVenta 
+                data: ventaLimpia 
             };
             
             pb.collection("ventas").create(ventaNube, { requestKey: null })
             .then(async (respPB) => {
                 console.log("✅ Venta subida con éxito a PocketBase:", respPB.id);
+                nuevaVenta.pb_record_id = respPB.id;
                 nuevaVenta.sync_pendiente = false;
                 if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(nuevaVenta);
             })
@@ -4939,8 +5213,6 @@ window.confirmarVenta = async function(cambioFinal = 0) {
             try { localStorage.setItem("pos_promociones_v1", JSON.stringify(promociones)); } catch(e){}
             
             if (typeof pb !== 'undefined' && navigator.onLine) {
-                let miNegocioId = pb.authStore.model ? pb.authStore.model.negocio_id : localStorage.getItem('pos_negocio_id_saas');
-                
                 Object.values(promosParaActualizar).forEach(async (pTracking) => {
                     try {
                         let filtroNegocio = miNegocioId ? `negocio_id="${miNegocioId}"` : "";
@@ -4972,10 +5244,7 @@ window.confirmarVenta = async function(cambioFinal = 0) {
         }
 
         carV = []; nombreVentaActual = ""; 
-        // Agrega esto justo después de donde dice carV = []; o al terminar de cobrar/cancelar
-window.historialVentaActual = [];
-// window.idVentaPausadaActual = null; 
-nombreVentaActual = "";
+        window.historialVentaActual = [];
         if (typeof forceWholesale !== 'undefined') forceWholesale = false; 
         if (typeof pagosCobro !== 'undefined') pagosCobro.length = 0; window.pagosCobro = [];
         if (typeof restanteCobro !== 'undefined') restanteCobro = 0; window.restanteCobro = 0;
@@ -4987,7 +5256,6 @@ nombreVentaActual = "";
             if(typeof window.renderV === "function") window.renderV(); 
             if(typeof window.renderClientes === "function") window.renderClientes();
         }, 50); 
-        
         
     } catch(err) { 
         console.error("Error en Venta:", err); 
@@ -6333,427 +6601,410 @@ window.finalizarCompra = async function() {
 // 🛒 GUARDADO DE COMPRAS E INVENTARIO (CON RADAR DE ERRORES EN NUBE)
 // ====================================================================
 window.procesarGuardadoEInventario = async function(totalCompra, metodoNombre, metaPago) {
-    // 🛡️ 1. ESCUDO ANTI-DOBLE CLIC: Si ya está guardando, bloquea el paso
     if (window._guardandoCompraActiva) {
         console.warn("⏳ Bloqueando doble clic. La compra ya se está procesando...");
         return;
     }
-    window._guardandoCompraActiva = true; // Cerramos el candado
+    window._guardandoCompraActiva = true;
 
     try {
-        let prov = document.getElementById('c_proveedor') ? document.getElementById('c_proveedor').value.trim() : "";
-        let esInventarioInicial = document.getElementById('c_inventario_inicial') ? document.getElementById('c_inventario_inicial').checked : false;
+        const prov = document.getElementById('c_proveedor') ? document.getElementById('c_proveedor').value.trim() : "";
+        const esInventarioInicial = document.getElementById('c_inventario_inicial') ? document.getElementById('c_inventario_inicial').checked : false;
+        const suc = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
+        const usr = typeof usuarioActual !== 'undefined' ? usuarioActual : 'Admin';
+        const hoy = typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0];
+        const horaActual = new Date().toLocaleTimeString();
+        const esOfflineCompra = !navigator.onLine;
+        const idCompra = Date.now() + "_" + suc + "_" + String(Math.floor(Math.random() * 1000000));
 
-        let miNegocioId = (typeof pb !== 'undefined' && pb.authStore?.isValid && pb.authStore.model?.negocio_id)
-            ? pb.authStore.model.negocio_id 
-            : localStorage.getItem('pos_negocio_id_saas');
+        const itemsCompraClon = JSON.parse(JSON.stringify(carC || []));
+        const productosAfectados = new Set();
+        const kardexNuevos = [];
 
-        // --- 1. Lógica para actualizar existencias y costos ---
-        for (let x of carC) { 
+        // --- 1. ACTUALIZACIÓN LOCAL INSTANTÁNEA (RAM + INDEXEDDB + KÁRDEX) ---
+        for (let x of itemsCompraClon) {
             try {
-                let prod = inv[x.cod];
-                if (prod && prod.tipo === 'kit' && prod.comp && prod.comp.length > 0) {
-                    for (let c of prod.comp) {
-                        let codComp = c.cod; 
-                        let maestroComp = typeof obtenerProductoMaestro === 'function' ? obtenerProductoMaestro(codComp) : inv[codComp];
-                        let cantTotalAumentar = (c.can || 1) * x.can; 
-                        
-                        if (maestroComp) {
-                            if (!maestroComp.stock) maestroComp.stock = {};
-                            maestroComp.stock[sucursalActual] = (maestroComp.stock[sucursalActual] || 0) + cantTotalAumentar;
-                            maestroComp.updatedAt = Date.now();
-                            
-                            let docIdAActualizar = maestroComp === inv[codComp] ? codComp : inv[codComp].grupo;
-                            
-                            // 🌟 KITS EN POCKETBASE (Secuencial con await para proteger el servidor)
-                            if (typeof pb !== 'undefined' && docIdAActualizar) {
-                                try {
-                                    let idBuscarKit = String(docIdAActualizar);
-                                    let filtro = `doc_id="${idBuscarKit}"`;
-                                    if (miNegocioId) filtro += ` && negocio_id="${miNegocioId}"`;
+                const ahoraMs = Date.now();
+                const prod = inv[x.cod];
+                if (!prod) continue;
 
-                                    try {
-                                        let pNube = await pb.collection("inventario").getFirstListItem(filtro, { requestKey: null });
-                                        if (pNube && pNube.data) {
-                                            if (!pNube.data.stock) pNube.data.stock = {};
-                                            pNube.data.stock[sucursalActual] = (parseFloat(pNube.data.stock[sucursalActual]) || 0) + cantTotalAumentar;
-                                            pNube.data.updatedAt = Date.now();
-                                            
-                                            await pb.collection("inventario").update(pNube.id, {
-                                                data: pNube.data,
-                                                negocio_id: miNegocioId
-                                            }, { requestKey: null });
-                                        }
-                                    } catch(errNoExiste) {
-                                        let nuevoDoc = { 
-                                            doc_id: idBuscarKit, 
-                                            data: maestroComp,
-                                            negocio_id: miNegocioId 
-                                        };
-                                        await pb.collection("inventario").create(nuevoDoc, { requestKey: null });
-                                    }
-                                } catch(e) { console.warn("Error PB Kit async", e); }
-                            } else if (typeof db !== 'undefined' && docIdAActualizar) {
-                                try {
-                                    let docSnap = await db.collection("inventario").doc(String(docIdAActualizar)).get();
-                                    if (docSnap.exists) {
-                                        let pNube = docSnap.data();
-                                        if (!pNube.stock) pNube.stock = {};
-                                        if (!pNube.inv_sucursales) pNube.inv_sucursales = {};
-                                        let nuevoStockK = (parseFloat(pNube.stock[sucursalActual]) || 0) + cantTotalAumentar;
-                                        pNube.stock[sucursalActual] = nuevoStockK;
-                                        pNube.inv_sucursales[sucursalActual] = nuevoStockK;
-                                        pNube.updatedAt = Date.now();
-                                        await db.collection("inventario").doc(String(docIdAActualizar)).set(pNube);
-                                    }
-                                } catch(e) { console.warn("Error FB Kit async", e); }
+                const cantComprada = parseFloat(x.can) || 0;
+                if (cantComprada <= 0) continue;
+
+                if (prod.tipo === 'kit' && Array.isArray(prod.comp) && prod.comp.length > 0) {
+                    for (let c of prod.comp) {
+                        const codComp = String(c.cod);
+                        const maestroComp = typeof obtenerProductoMaestro === 'function' ? obtenerProductoMaestro(codComp) : inv[codComp];
+                        const cantTotalAumentar = (parseFloat(c.can) || 1) * cantComprada;
+
+                        if (maestroComp) {
+                            const codRealComp = String(maestroComp.id || maestroComp.cod || codComp);
+                            if (!maestroComp.stock || typeof maestroComp.stock !== 'object') maestroComp.stock = {};
+                            const stockAntesComp = parseFloat(maestroComp.stock[suc]) || 0;
+                            const stockDespuesComp = parseFloat((stockAntesComp + cantTotalAumentar).toFixed(3));
+
+                            maestroComp.stock[suc] = stockDespuesComp;
+                            maestroComp.updatedAt = ahoraMs;
+                            maestroComp.sync_pendiente = true;
+                            productosAfectados.add(codRealComp);
+
+                            const idKComp = `${ahoraMs}_${Math.floor(Math.random() * 1000)}`;
+                            let regKComp = {
+                                id: idKComp,
+                                doc_id: idKComp,
+                                timestamp_ms: ahoraMs,
+                                fecha: hoy,
+                                hora: horaActual,
+                                codigo: codRealComp,
+                                nombre: maestroComp.nom || prod.nom,
+                                tipo: esInventarioInicial ? "CARGA INICIAL" : "COMPRA",
+                                cantidad: cantTotalAumentar,
+                                stock_antes: stockAntesComp,
+                                stock_despues: stockDespuesComp,
+                                precio: parseFloat(maestroComp.pv) || 0,
+                                costo: parseFloat(maestroComp.cos) || 0,
+                                sucursal: suc,
+                                cajero: usr,
+                                id_venta: idCompra,
+                                calculado_local: esOfflineCompra,
+                                origen_calculado_local: esOfflineCompra,
+                                sync_pendiente: true
+                            };
+                            if (typeof window.preprocesarMovimientoKardex === 'function') {
+                                regKComp = window.preprocesarMovimientoKardex(regKComp) || regKComp;
                             }
+                            kardexNuevos.push(regKComp);
                         }
                     }
-                } else if (prod) {
-                    let maestro = typeof obtenerProductoMaestro === 'function' ? obtenerProductoMaestro(x.cod) : inv[x.cod];
-                    
+                } else {
+                    const maestro = typeof obtenerProductoMaestro === 'function' ? obtenerProductoMaestro(x.cod) : inv[x.cod];
+                    const codMaestro = String(maestro.id || maestro.cod || x.cod);
+
                     let stockAntesReal = 0;
                     if (maestro.stock && typeof maestro.stock === 'object') {
-                        stockAntesReal = parseFloat(maestro.stock[sucursalActual]) || 0;
+                        stockAntesReal = parseFloat(maestro.stock[suc]) || 0;
                     } else {
                         stockAntesReal = parseFloat(maestro.stock) || parseFloat(maestro.existencia) || parseFloat(maestro.can) || 0;
                     }
 
-                    let stockDespuesReal = stockAntesReal + parseFloat(x.can);
-
-                    if (!maestro.stock) maestro.stock = {}; 
-                    maestro.stock[sucursalActual] = stockDespuesReal; 
-                    
-                    let conceptoKardex = esInventarioInicial ? "CARGA INICIAL" : "COMPRA";
-                    
-                    if (typeof registrarEnKardex === 'function') {
-                        registrarEnKardex(x.cod, prod.nom, conceptoKardex, x.can, x.pre || prod.pv, x.cos || prod.cos, stockAntesReal, stockDespuesReal);
-                    }
+                    const stockDespuesReal = parseFloat((stockAntesReal + cantComprada).toFixed(3));
+                    if (!maestro.stock || typeof maestro.stock !== 'object') maestro.stock = {};
+                    maestro.stock[suc] = stockDespuesReal;
 
                     let costoCompraUnitarioBase = 0;
-                    if (x.cos_base !== undefined) { 
-                        costoCompraUnitarioBase = parseFloat(x.cos_base); 
-                        if (x.iva !== undefined) prod.iva = x.iva; 
-                    } else if (x.cos !== undefined) { 
-                        costoCompraUnitarioBase = parseFloat(x.cos / (1 + ((prod.iva||0) / 100))); 
+                    if (x.cos_base !== undefined) {
+                        costoCompraUnitarioBase = parseFloat(x.cos_base);
+                        if (x.iva !== undefined) prod.iva = x.iva;
+                    } else if (x.cos !== undefined) {
+                        costoCompraUnitarioBase = parseFloat(x.cos / (1 + ((prod.iva || 0) / 100)));
                     }
 
                     if (costoCompraUnitarioBase > 0) {
-                        let costoHistorico = prod.cos_promedio !== undefined ? parseFloat(prod.cos_promedio) : (parseFloat(prod.cos) || 0);
-                        let valorViejo = stockAntesReal * costoHistorico;
-                        let valorNuevo = x.can * costoCompraUnitarioBase;
-                        let piezasTotales = stockAntesReal + x.can;
-                        let costoPromedio = (valorViejo + valorNuevo) / piezasTotales;
-                        
+                        const costoHistorico = prod.cos_promedio !== undefined ? parseFloat(prod.cos_promedio) : (parseFloat(prod.cos) || 0);
+                        const valorViejo = Math.max(0, stockAntesReal) * costoHistorico;
+                        const valorNuevo = cantComprada * costoCompraUnitarioBase;
+                        const piezasTotales = Math.max(0, stockAntesReal) + cantComprada;
+                        const costoPromedio = piezasTotales > 0 ? ((valorViejo + valorNuevo) / piezasTotales) : costoCompraUnitarioBase;
+
                         prod.cos_promedio = parseFloat(costoPromedio.toFixed(2));
                         prod.cos = parseFloat(costoCompraUnitarioBase.toFixed(2));
                     }
 
                     if (x.pre !== undefined) {
                         if (x.solo_sucursal) {
-                            if (!prod.pre_sucursales) prod.pre_sucursales = {}; 
-                            prod.pre_sucursales[sucursalActual] = parseFloat(x.pre);
+                            if (!prod.pre_sucursales) prod.pre_sucursales = {};
+                            prod.pre_sucursales[suc] = parseFloat(x.pre);
                         } else {
-                            prod.pv = parseFloat(x.pre); 
-                            if (prod.pre_sucursales && prod.pre_sucursales[sucursalActual] !== undefined) delete prod.pre_sucursales[sucursalActual];
+                            prod.pv = parseFloat(x.pre);
+                            if (prod.pre_sucursales && prod.pre_sucursales[suc] !== undefined) delete prod.pre_sucursales[suc];
                         }
                     }
-                    
-                    prod.updatedAt = Date.now(); 
-                    if (maestro !== prod) maestro.updatedAt = Date.now();
-                    
-                    // 🌟 PRODUCTOS NORMALES EN POCKETBASE (Secuencial con await para proteger el servidor)
-                    if (typeof pb !== 'undefined' && x.cod) {
-                        try {
-                            let idBuscar = String(x.cod);
-                            let filtro = `doc_id="${idBuscar}"`;
-                            if (miNegocioId) filtro += ` && negocio_id="${miNegocioId}"`;
 
-                            try {
-                                let pNube = await pb.collection("inventario").getFirstListItem(filtro, { requestKey: null });
-                                if (pNube && pNube.data) {
-                                    if (!pNube.data.stock) pNube.data.stock = {};
-                                    pNube.data.stock[sucursalActual] = (parseFloat(pNube.data.stock[sucursalActual]) || 0) + parseFloat(x.can);
-                                    
-                                    if (prod.nom !== undefined) pNube.data.nom = prod.nom;
-                                    if (prod.cos !== undefined) pNube.data.cos = prod.cos;
-                                    if (prod.cos_promedio !== undefined) pNube.data.cos_promedio = prod.cos_promedio;
-                                    if (prod.iva !== undefined) pNube.data.iva = prod.iva;
-                                    if (prod.pv !== undefined) pNube.data.pv = prod.pv;
-                                    if (prod.gan !== undefined) pNube.data.gan = prod.gan;
-                                    if (prod.dep !== undefined) pNube.data.dep = prod.dep;
-                                    if (prod.tipo !== undefined) pNube.data.tipo = prod.tipo;
+                    prod.updatedAt = ahoraMs;
+                    prod.sync_pendiente = true;
+                    prod.stock_pendiente = esOfflineCompra; // 👈 Aquí va prod
+                    productosAfectados.add(String(prod.id || x.cod));
 
-                                    if (prod.pm !== undefined) pNube.data.pm = prod.pm;
-                                    if (prod.md !== undefined) pNube.data.md = prod.md;
-                                    if (prod.pm2 !== undefined) pNube.data.pm2 = prod.pm2;
-                                    if (prod.md2 !== undefined) pNube.data.md2 = prod.md2;
-
-                                    if (prod.pre_sucursales) pNube.data.pre_sucursales = prod.pre_sucursales;
-                                    if (prod.comp) pNube.data.comp = prod.comp;
-                                    pNube.data.updatedAt = Date.now();
-
-                                    await pb.collection("inventario").update(pNube.id, {
-                                        data: pNube.data,
-                                        negocio_id: miNegocioId
-                                    }, { requestKey: null });
-                                }
-                            } catch (errNoExiste) {
-                                let idFinal = String(idBuscar).trim() || String(Date.now());
-                                
-                                let prodLimpio = {};
-                                try {
-                                    prodLimpio = JSON.parse(JSON.stringify(prod));
-                                } catch(e) {
-                                    prodLimpio = { ...prod };
-                                }
-                                
-                                prodLimpio.updatedAt = Date.now();
-                                
-                                if (typeof prodLimpio.stock !== 'object' || prodLimpio.stock === null) {
-                                    prodLimpio.stock = {};
-                                }
-                                prodLimpio.stock[sucursalActual] = parseFloat(x.can) || 0;
-
-                                let nuevoDoc = { 
-                                    doc_id: idFinal, 
-                                    data: prodLimpio,
-                                    negocio_id: miNegocioId 
-                                };
-                                
-                                try {
-                                    await pb.collection("inventario").create(nuevoDoc, { requestKey: null });
-                                } catch (errNuevo) {
-                                    console.error(`❌ DETALLE EXACTO DEL ERROR AL CREAR PRODUCTO ${idFinal}:`, errNuevo.data ? errNuevo.data : errNuevo);
-                                }
-                            }
-
-                            if (maestro !== prod && prod.grupo) {
-                                try {
-                                    let filtroGrupo = `doc_id="${prod.grupo}"`;
-                                    if (miNegocioId) filtroGrupo += ` && negocio_id="${miNegocioId}"`;
-
-                                    let mNube = await pb.collection("inventario").getFirstListItem(filtroGrupo, { requestKey: null });
-                                    if (mNube && mNube.data) {
-                                        if (!mNube.data.stock) mNube.data.stock = {};
-                                        mNube.data.stock[sucursalActual] = (parseFloat(mNube.data.stock[sucursalActual]) || 0) + parseFloat(x.can);
-                                        mNube.data.updatedAt = Date.now();
-                                        
-                                        await pb.collection("inventario").update(mNube.id, {
-                                            data: mNube.data,
-                                            negocio_id: miNegocioId
-                                        }, { requestKey: null });
-                                    }
-                                } catch(e) {}
-                            }
-                        } catch(e) { console.warn("Error PB Compra background:", e); }
-                    } else if (typeof db !== 'undefined' && x.cod) {
-                        try {
-                            let docSnap = await db.collection("inventario").doc(String(x.cod)).get();
-                            if (docSnap.exists) {
-                                let pNube = docSnap.data();
-                                if (!pNube.stock) pNube.stock = {};
-                                if (!pNube.inv_sucursales) pNube.inv_sucursales = {};
-                                
-                                let nuevoStockP = (parseFloat(pNube.stock[sucursalActual]) || 0) + parseFloat(x.can);
-                                pNube.stock[sucursalActual] = nuevoStockP;
-                                pNube.inv_sucursales[sucursalActual] = nuevoStockP;
-                                
-                                if (prod.cos !== undefined) pNube.cos = prod.cos;
-                                if (prod.cos_promedio !== undefined) pNube.cos_promedio = prod.cos_promedio;
-                                if (prod.iva !== undefined) pNube.iva = prod.iva;
-                                if (prod.pv !== undefined) pNube.pv = prod.pv;
-                                if (prod.pre_sucursales) pNube.pre_sucursales = prod.pre_sucursales;
-                                pNube.updatedAt = Date.now();
-
-                                await db.collection("inventario").doc(String(x.cod)).set(pNube);
-                            }
-                            
-                            if (maestro !== prod && prod.grupo) {
-                                let mSnap = await db.collection("inventario").doc(String(prod.grupo)).get();
-                                if (mSnap.exists) {
-                                    let mNube = mSnap.data();
-                                    if (!mNube.stock) mNube.stock = {};
-                                    if (!mNube.inv_sucursales) mNube.inv_sucursales = {};
-                                    let nuevoStockG = (parseFloat(mNube.stock[sucursalActual]) || 0) + parseFloat(x.can);
-                                    mNube.stock[sucursalActual] = nuevoStockG;
-                                    mNube.inv_sucursales[sucursalActual] = nuevoStockG;
-                                    mNube.updatedAt = Date.now();
-                                    await db.collection("inventario").doc(String(prod.grupo)).set(mNube);
-                                }
-                            }
-                        } catch(e) { console.warn("Error FB Compra background:", e); }
+                    if (maestro !== prod) {
+                        maestro.updatedAt = ahoraMs;
+                        maestro.sync_pendiente = true;
+                        maestro.stock_pendiente = esOfflineCompra; // 👈 Aquí va maestro (no maestroComp)
+                        productosAfectados.add(codMaestro);
                     }
+                    const conceptoKardex = esInventarioInicial ? "CARGA INICIAL" : "COMPRA";
+                    const idKCompra = `${ahoraMs}_${Math.floor(Math.random() * 1000)}`;
+                    let regKardex = {
+                        id: idKCompra,
+                        doc_id: idKCompra,
+                        timestamp_ms: ahoraMs,
+                        fecha: hoy,
+                        hora: horaActual,
+                        codigo: codMaestro,
+                        nombre: prod.nom || 'Producto',
+                        tipo: conceptoKardex,
+                        cantidad: cantComprada,
+                        stock_antes: stockAntesReal,
+                        stock_despues: stockDespuesReal,
+                        precio: parseFloat(x.pre || prod.pv || 0),
+                        costo: parseFloat(x.cos || prod.cos || 0),
+                        sucursal: suc,
+                        cajero: usr,
+                        id_venta: idCompra,
+                        calculado_local: esOfflineCompra,
+                        origen_calculado_local: esOfflineCompra,
+                        sync_pendiente: true
+                    };
+
+                    if (typeof window.preprocesarMovimientoKardex === 'function') {
+                        regKardex = window.preprocesarMovimientoKardex(regKardex) || regKardex;
+                    }
+                    kardexNuevos.push(regKardex);
                 }
             } catch (errorItem) {
-                console.error("Error aislando producto: ", x.cod, errorItem);
+                console.error("Error procesando producto en compra:", x.cod, errorItem);
             }
         }
 
-        // --- 2. Guardado de datos y persistencia local ---
-        setTimeout(() => {
-            try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch(e) {}
-        }, 50);
+        // Guardar productos afectados en IndexedDB y localStorage
+        const arrProdsGuardar = Array.from(productosAfectados).map(c => inv[c]).filter(Boolean);
+        if (window.dbLocal && dbLocal.productos && arrProdsGuardar.length > 0) {
+            await dbLocal.productos.bulkPut(arrProdsGuardar).catch(() => {});
+        }
+        try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (e) {}
 
-        let idCompra = Date.now() + "_" + sucursalActual + "_" + String(Math.floor(Math.random() * 1000000));
-        let objetoCompra = { 
-            id: idCompra, 
-            doc_id: String(idCompra), 
-            fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0], 
-            hora: new Date().toLocaleTimeString(), 
-            cajero: usuarioActual, 
-            sucursal: sucursalActual, 
-            proveedor: prov || "General", 
-            metodo: metodoNombre, 
-            total: totalCompra, 
-            items: carC,
-            ...metaPago 
+        // Guardar movimientos en Kárdex local (RAM + IndexedDB)
+        if (kardexNuevos.length > 0) {
+            if (Array.isArray(window.historialKardex)) window.historialKardex.unshift(...kardexNuevos);
+            if (Array.isArray(window.kardex)) window.kardex.unshift(...kardexNuevos);
+            if (window.dbLocal && dbLocal.kardex) {
+                await dbLocal.kardex.bulkPut(kardexNuevos).catch(() => {});
+            }
+            window.kardexIndexado = null;
+        }
+
+        // Guardar el ticket de compra localmente con bandera pendiente
+        const objetoCompra = {
+            id: idCompra,
+            doc_id: String(idCompra),
+            fecha: hoy,
+            hora: horaActual,
+            cajero: usr,
+            sucursal: suc,
+            proveedor: prov || "General",
+            metodo: metodoNombre,
+            total: totalCompra,
+            items: itemsCompraClon,
+            updatedAt: Date.now(),
+            sync_pendiente: true,
+            ...metaPago
         };
-        
+
         if (typeof compras === 'undefined') window.compras = [];
-        compras.push(objetoCompra); 
+        compras.push(objetoCompra);
 
         if (metodoNombre && metodoNombre.toLowerCase().includes("efectivo")) {
-            let esMixtoEspecial = metaPago && metaPago.metodo === "Mixto Especial";
+            const esMixtoEspecial = metaPago && metaPago.metodo === "Mixto Especial";
             if (!esMixtoEspecial && typeof window.actualizarAcumuladorSesion === 'function') {
                 window.actualizarAcumuladorSesion('compra_efectivo', totalCompra);
             }
         }
 
         if (compras.length > 100) compras = compras.slice(-100);
-        try { 
-            localStorage.setItem("pos_compras_local", JSON.stringify(compras)); 
-        } catch(e) {
-            localStorage.removeItem("pos_compras_local");
-            compras = compras.slice(-20); 
-            try { localStorage.setItem("pos_compras_local", JSON.stringify(compras)); } catch(err) {}
-        }
-        
-        if (typeof db !== 'undefined') {
-            db.collection("compras").doc(String(idCompra)).set(objetoCompra).catch(e => console.error("Error Nube Compras FB: ", e));
-        }
-        
-        if (typeof pb !== 'undefined') {
-            try {
-                let compraNube = { 
-                    doc_id: String(idCompra),
-                    data: objetoCompra,
-                    negocio_id: miNegocioId
-                };
-                await pb.collection("compras").create(compraNube, { requestKey: null });
-            } catch(e) {
-                console.warn("Error Nube Compras PB:", e);
-            }
+        try {
+            localStorage.setItem("pos_compras_local", JSON.stringify(compras));
+        } catch (e) {
+            compras = compras.slice(-25);
+            try { localStorage.setItem("pos_compras_local", JSON.stringify(compras)); } catch (_) {}
         }
 
-        // --- 3. Auditoría contable ---
+        // Auditoría contable local
         if (metaPago && metaPago.metodo === "Mixto Especial" && metaPago.cajas_afectadas) {
-            let cajas = metaPago.cajas_afectadas;
+            const cajas = metaPago.cajas_afectadas;
             for (let cajeroAfectado of Object.keys(cajas)) {
-                let montoRetirado = parseFloat(cajas[cajeroAfectado]) || 0;
+                const montoRetirado = parseFloat(cajas[cajeroAfectado]) || 0;
                 if (montoRetirado > 0 && cajeroAfectado !== "Banco_Directo") {
-                    let idMov = Date.now() + Math.floor(Math.random() * 1000); 
-                    let nuevoRetiro = {
+                    const idMov = Date.now() + Math.floor(Math.random() * 1000);
+                    const nuevoRetiro = {
                         id: idMov,
-                        fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0],
-                        hora: new Date().toLocaleTimeString(),
-                        cajero: cajeroAfectado, 
-                        sucursal: sucursalActual, 
+                        fecha: hoy,
+                        hora: horaActual,
+                        cajero: cajeroAfectado,
+                        sucursal: suc,
                         tipo: 'Retiro',
                         monto: montoRetirado,
                         motivo: `COMPRA MIXTA ESP. (Fondo tomado por Admin para proveedor: ${prov || "General"})`
                     };
                     if (typeof movimientos !== 'undefined') {
                         movimientos.push(nuevoRetiro);
-                        try { localStorage.setItem("pos_movimientos_v1", JSON.stringify(movimientos)); } catch(e) {}
-                    }
-                    if (typeof db !== 'undefined') {
-                        db.collection("movimientos").doc(String(idMov)).set(nuevoRetiro).catch(e => console.error("Error retiro auditoría:", e));
+                        try { localStorage.setItem("pos_movimientos_v1", JSON.stringify(movimientos)); } catch (e) {}
                     }
                 }
             }
         }
 
-        // --- 4. Libreta del proveedor ---
+        // Libreta del proveedor local
+        let idProveedorActualizar = null;
         if (metaPago && metaPago.es_credito && metaPago.monto_credito > 0) {
-            let nomInput = prov || "Proveedor General";
-            let nomLimpio = nomInput.split('_')[0]; 
-            let sucLimpia = String(sucursalActual || "").replace(/📍/g, '').trim();
-            let idUnico = nomLimpio + "_" + sucLimpia;
-            
+            const nomInput = prov || "Proveedor General";
+            const nomLimpio = nomInput.split('_')[0];
+            const sucLimpia = String(suc || "").replace(/📍/g, '').trim();
+            idProveedorActualizar = nomLimpio + "_" + sucLimpia;
+
             if (typeof proveedores === 'undefined') window.proveedores = {};
-            
-            if (!proveedores[idUnico]) {
-                proveedores[idUnico] = { nom: nomLimpio, sucursal: sucLimpia, saldo: 0, historial: [] };
+            if (!proveedores[idProveedorActualizar]) {
+                proveedores[idProveedorActualizar] = { nom: nomLimpio, sucursal: sucLimpia, saldo: 0, historial: [] };
             } else {
-                proveedores[idUnico].nom = nomLimpio;
-                proveedores[idUnico].sucursal = sucLimpia;
+                proveedores[idProveedorActualizar].nom = nomLimpio;
+                proveedores[idProveedorActualizar].sucursal = sucLimpia;
             }
-            
-            proveedores[idUnico].saldo = (proveedores[idUnico].saldo || 0) + metaPago.monto_credito;
-            if (!proveedores[idUnico].historial) proveedores[idUnico].historial = [];
-            proveedores[idUnico].historial.push({ 
-                fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0], 
-                hora: new Date().toLocaleTimeString(), 
-                tipo: 'Compra', 
-                monto: metaPago.monto_credito, 
-                detalle: `Folio Ticket Nube: ${idCompra}` 
+
+            proveedores[idProveedorActualizar].saldo = (proveedores[idProveedorActualizar].saldo || 0) + metaPago.monto_credito;
+            if (!proveedores[idProveedorActualizar].historial) proveedores[idProveedorActualizar].historial = [];
+            proveedores[idProveedorActualizar].historial.push({
+                fecha: hoy,
+                hora: horaActual,
+                tipo: 'Compra',
+                monto: metaPago.monto_credito,
+                detalle: `Folio Ticket Nube: ${idCompra}`
             });
+            proveedores[idProveedorActualizar].sync_pendiente = true;
 
-            try { localStorage.setItem("pos_proveedores_v1", JSON.stringify(proveedores)); } catch(e) {}
-
-            if (typeof db !== 'undefined') {
-                db.collection("proveedores").doc(idUnico).set(proveedores[idUnico]).catch(e => console.warn("Error Firebase:", e));
-            }
-
-            if (typeof pb !== 'undefined') {
-                try {
-                    let provCrear = { 
-                        doc_id: String(idUnico), 
-                        data: proveedores[idUnico],
-                        negocio_id: miNegocioId 
-                    };
-                    let filtroProv = `doc_id="${idUnico}"`;
-                    if (miNegocioId) filtroProv += ` && negocio_id="${miNegocioId}"`;
-                    
-                    let pvNube = await pb.collection("proveedores").getFirstListItem(filtroProv, { requestKey: null });
-                    await pb.collection("proveedores").update(pvNube.id, {
-                        data: proveedores[idUnico],
-                        negocio_id: miNegocioId
-                    }, { requestKey: null });
-                } catch(e) {
-                    try {
-                        let provCrear = { 
-                            doc_id: String(idUnico), 
-                            data: proveedores[idUnico],
-                            negocio_id: miNegocioId 
-                        };
-                        await pb.collection("proveedores").create(provCrear, { requestKey: null });
-                    } catch(er) { console.warn(er); }
-                }
-            }
+            try { localStorage.setItem("pos_proveedores_v1", JSON.stringify(proveedores)); } catch (e) {}
             if (typeof renderProveedores === 'function') renderProveedores();
         }
 
-        // --- 5. Limpieza del carrito ---
-        carC = []; 
-        if (typeof renderC === 'function') renderC(); 
-        if (typeof renderI === 'function') renderI(); 
-        if (typeof renderCorte === 'function') renderCorte(); 
-        let checkInventario = document.getElementById('c_inventario_inicial');
-        if (checkInventario && checkInventario.checked) checkInventario.checked = false; 
+        // --- 2. LIMPIAR PANTALLA DE INMEDIATO (0ms DE ESPERA DE RED) ---
+        carC = [];
+        if (typeof renderC === 'function') renderC();
+        if (typeof renderI === 'function') renderI();
+        if (typeof renderCorte === 'function') renderCorte();
+        const checkInventario = document.getElementById('c_inventario_inicial');
+        if (checkInventario && checkInventario.checked) checkInventario.checked = false;
 
+        // --- 3. SINCRONIZACIÓN CON POCKETBASE EN SEGUNDO PLANO ---
+        if (typeof pb !== 'undefined' && navigator.onLine) {
+            (async () => {
+                const miNegocioId = (pb.authStore?.isValid && pb.authStore.model?.negocio_id)
+                    ? pb.authStore.model.negocio_id
+                    : localStorage.getItem('pos_negocio_id_saas');
+
+                // A. Subir movimientos de Kárdex
+                for (let movK of kardexNuevos) {
+                    try {
+                        const { sync_pendiente, _ts, _txt, _suc, ...limpioK } = movK;
+                        await pb.collection('kardex').create({
+                            negocio_id: miNegocioId,
+                            doc_id: movK.doc_id,
+                            stock_antes: movK.stock_antes,
+                            stock_despues: movK.stock_despues,
+                            data: limpioK
+                        }, { requestKey: null });
+                        movK.sync_pendiente = false;
+                        if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(movK).catch(() => {});
+                    } catch (e) {
+                        console.warn("⚠️ Kardex de compra quedó pendiente para subir:", e);
+                    }
+                }
+
+                // B. Subir suma de inventario en nube (protección multicaja)
+                const deltasPorCodigo = {};
+                for (let x of itemsCompraClon) {
+                    const p = inv[x.cod];
+                    if (!p) continue;
+                    const cantC = parseFloat(x.can) || 0;
+                    if (p.tipo === 'kit' && Array.isArray(p.comp)) {
+                        p.comp.forEach(c => {
+                            const m = typeof obtenerProductoMaestro === 'function' ? obtenerProductoMaestro(c.cod) : inv[c.cod];
+                            const codC = String(m?.id || m?.cod || c.cod);
+                            deltasPorCodigo[codC] = (deltasPorCodigo[codC] || 0) + ((parseFloat(c.can) || 1) * cantC);
+                        });
+                    } else {
+                        const m = typeof obtenerProductoMaestro === 'function' ? obtenerProductoMaestro(x.cod) : inv[x.cod];
+                        const codM = String(m?.id || m?.cod || x.cod);
+                        deltasPorCodigo[codM] = (deltasPorCodigo[codM] || 0) + cantC;
+                        if (String(x.cod) !== codM) deltasPorCodigo[String(x.cod)] = deltasPorCodigo[String(x.cod)] || 0;
+                    }
+                }
+
+                for (const [codSync, deltaSumar] of Object.entries(deltasPorCodigo)) {
+                    const pLoc = inv[codSync];
+                    if (!pLoc) continue;
+                    try {
+                        const codEsc = codSync.replace(/"/g, '\\"');
+                        const filtro = miNegocioId ? `negocio_id="${miNegocioId}" && doc_id="${codEsc}"` : `doc_id="${codEsc}"`;
+                        const pNube = await pb.collection("inventario").getFirstListItem(filtro, { requestKey: null }).catch(() => null);
+
+                        if (pNube && pNube.data) {
+                            if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
+                            if (deltaSumar > 0) {
+                                pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) + deltaSumar).toFixed(3));
+                            }
+                            if (pLoc.cos !== undefined) pNube.data.cos = pLoc.cos;
+                            if (pLoc.cos_promedio !== undefined) pNube.data.cos_promedio = pLoc.cos_promedio;
+                            if (pLoc.iva !== undefined) pNube.data.iva = pLoc.iva;
+                            if (pLoc.pv !== undefined) pNube.data.pv = pLoc.pv;
+                            if (pLoc.pre_sucursales) pNube.data.pre_sucursales = pLoc.pre_sucursales;
+                            pNube.data.updatedAt = Date.now();
+
+                            const dataLimpia = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(pNube.data) : pNube.data;
+                            await pb.collection("inventario").update(pNube.id, { data: dataLimpia, negocio_id: miNegocioId }, { requestKey: null });
+
+                            if (deltaSumar > 0) pLoc.stock[suc] = pNube.data.stock[suc];
+                            pLoc.pb_id = pNube.id;
+                            pLoc.sync_pendiente = false;
+                        } else {
+                            const { pb_id, sync_pendiente, ...resto } = pLoc;
+                            const dataNueva = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(resto) : resto;
+                            const creado = await pb.collection("inventario").create({ doc_id: codSync, data: dataNueva, negocio_id: miNegocioId }, { requestKey: null });
+                            pLoc.pb_id = creado.id;
+                            pLoc.sync_pendiente = false;
+                        }
+                        if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
+                        try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (_) {}
+                    } catch (e) {
+                        console.warn(`⚠️ Stock de ${codSync} quedó pendiente para subir:`, e);
+                    }
+                }
+
+                // C. Subir ticket de compra
+                try {
+                    const { sync_pendiente, ...compraLimpia } = objetoCompra;
+                    await pb.collection("compras").create({
+                        doc_id: String(idCompra),
+                        data: compraLimpia,
+                        negocio_id: miNegocioId
+                    }, { requestKey: null });
+                    objetoCompra.sync_pendiente = false;
+                    try { localStorage.setItem("pos_compras_local", JSON.stringify(compras)); } catch (_) {}
+                } catch (e) {
+                    console.warn("⚠️ Ticket de compra quedó pendiente para subir:", e);
+                }
+
+                // D. Subir saldo de proveedor si fue a crédito
+                if (idProveedorActualizar && proveedores[idProveedorActualizar]) {
+                    try {
+                        const filtroProv = miNegocioId
+                            ? `doc_id="${idProveedorActualizar}" && negocio_id="${miNegocioId}"`
+                            : `doc_id="${idProveedorActualizar}"`;
+                        const pvNube = await pb.collection("proveedores").getFirstListItem(filtroProv, { requestKey: null }).catch(() => null);
+                        if (pvNube) {
+                            await pb.collection("proveedores").update(pvNube.id, { data: proveedores[idProveedorActualizar], negocio_id: miNegocioId }, { requestKey: null });
+                        } else {
+                            await pb.collection("proveedores").create({ doc_id: idProveedorActualizar, data: proveedores[idProveedorActualizar], negocio_id: miNegocioId }, { requestKey: null });
+                        }
+                        proveedores[idProveedorActualizar].sync_pendiente = false;
+                        try { localStorage.setItem("pos_proveedores_v1", JSON.stringify(proveedores)); } catch (_) {}
+                    } catch (e) {}
+                }
+            })();
+        }
     } finally {
         if (typeof window.eliminarCompraPausadaActual === 'function') {
             window.eliminarCompraPausadaActual();
         }
-
-        // 🔓 2. LIBERAR ESCUDO: Se ejecuta siempre al final
         window._guardandoCompraActiva = false;
     }
 };
-
 // ==========================================
 // ✏️ AJUSTE MANUAL DE STOCK
 // ==========================================
@@ -9008,7 +9259,6 @@ async function abrirVisorTickets() {
 
 async function filtrarVisorTickets(forzarUltimoTicket = false) {
     let modal = document.getElementById('modalVisor');
-    // 🛑 ESCUDO: Si el visor NO está abierto en pantalla, no gastar CPU ni interrumpir
     if (modal && modal.style.display !== 'block') return;
 
     let searchInput = document.getElementById('visor_search');
@@ -9021,11 +9271,11 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
     let altDate = selectedDate;
     if (selectedDate.includes('-')) {
         let partes = selectedDate.split('-');
-        altDate = `${partes[2]}/${partes[1]}/${partes[0]}`; 
+        altDate = `${partes[2]}/${partes[1]}/${partes[0]}`;
     }
 
-    // 1. Descarga del día en PocketBase (con comillas simples corregidas para evitar error 400)
-    if (selectedDate !== '' && typeof pb !== 'undefined') {
+    // 1. Descarga del día en PocketBase protegiendo devoluciones locales pendientes o más recientes
+    if (selectedDate !== '' && typeof pb !== 'undefined' && navigator.onLine) {
         if (selectedDate !== ultimaFechaVisor) {
             ultimaFechaVisor = selectedDate;
             let counterEl = document.getElementById('visor_counter');
@@ -9036,36 +9286,52 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
                 let finDia = `${selectedDate} 23:59:59.999Z`;
 
                 let records = await pb.collection('ventas').getFullList({
-                    filter: `created >= '${inicioDia}' && created <= '${finDia}'`, 
+                    filter: `created >= '${inicioDia}' && created <= '${finDia}'`,
                     sort: '-created',
                     requestKey: null
                 });
+
+                // Leer copias locales para no pisar cambios offline ni versiones más nuevas
+                const mapaLocal = new Map();
+                if (window.dbLocal && dbLocal.ventas) {
+                    const locales = await dbLocal.ventas.toArray().catch(() => []);
+                    locales.forEach(loc => {
+                        const k = String(loc.folio || loc.doc_id || loc.id || '').trim();
+                        if (k) mapaLocal.set(k, loc);
+                    });
+                }
 
                 let nuevosParaDisco = [];
                 records.forEach(r => {
                     let rawData = r.data || r;
                     if (typeof rawData === 'string') {
-                        try { rawData = JSON.parse(rawData); } catch(e) {}
+                        try { rawData = JSON.parse(rawData); } catch (e) {}
                     }
 
-                    let folioReal = String(rawData.folio || rawData.doc_id || rawData.id_venta || r.doc_id || rawData.id || r.id);
+                    let folioReal = String(rawData.folio || rawData.doc_id || rawData.id_venta || r.doc_id || rawData.id || r.id).trim();
+                    if (!folioReal) return;
 
-                    let ticketNube = {
+                    const existenteLocal = mapaLocal.get(folioReal);
+                    if (existenteLocal) {
+                        if (existenteLocal.sync_pendiente === true) return;
+                        const tsLocal = Number(existenteLocal.updatedAt) || 0;
+                        const tsNube = Number(rawData.updatedAt) || 0;
+                        if (tsLocal > tsNube) return;
+                    }
+
+                    nuevosParaDisco.push({
                         ...rawData,
                         id: folioReal,
                         doc_id: folioReal,
                         folio: folioReal,
                         pb_record_id: r.id,
-                        created: r.created
-                    };
-                    
-                    if (ticketNube && ticketNube.id) {
-                        nuevosParaDisco.push(ticketNube);
-                    }
+                        created: r.created,
+                        sync_pendiente: false
+                    });
                 });
 
                 if (window.dbLocal && dbLocal.ventas && nuevosParaDisco.length > 0) {
-                    await dbLocal.ventas.bulkPut(nuevosParaDisco).catch(()=>{});
+                    await dbLocal.ventas.bulkPut(nuevosParaDisco).catch(() => {});
                 }
             } catch (e) {
                 console.warn("⚠️ No se pudo descargar el día en la nube:", e);
@@ -9073,14 +9339,16 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
         }
     }
 
-    // 2. Extraer y deduplicar ventas
+    // 2. Extraer y deduplicar ventas dando prioridad a sync_pendiente y mayor updatedAt
     let todasLasVentasBrutas = [];
     if (window.dbLocal && dbLocal.ventas) {
-        try { todasLasVentasBrutas = await dbLocal.ventas.toArray(); } catch(e) {}
+        try { todasLasVentasBrutas = await dbLocal.ventas.toArray(); } catch (e) {}
     }
-
     if (typeof ventas !== 'undefined' && Array.isArray(ventas)) {
         todasLasVentasBrutas.push(...ventas);
+    }
+    if (Array.isArray(window.ventas) && window.ventas !== (typeof ventas !== 'undefined' ? ventas : null)) {
+        todasLasVentasBrutas.push(...window.ventas);
     }
 
     const extraerFolioClave = (v) => {
@@ -9097,22 +9365,32 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
         if (!clave) continue;
 
         if (!mapaVentasUnicas.has(clave)) {
-            mapaVentasUnicas.set(clave, { 
-                ...v, 
-                id: clave, 
-                doc_id: clave, 
-                folio: clave 
-            });
-        } else {
-            let anterior = mapaVentasUnicas.get(clave);
             mapaVentasUnicas.set(clave, {
-                ...anterior,
                 ...v,
                 id: clave,
                 doc_id: clave,
+                folio: clave
+            });
+        } else {
+            let anterior = mapaVentasUnicas.get(clave);
+            const pendAnt = anterior.sync_pendiente === true;
+            const pendNuevo = v.sync_pendiente === true;
+            const tsAnt = Number(anterior.updatedAt) || 0;
+            const tsNuevo = Number(v.updatedAt) || 0;
+
+            // Determinar cuál copia es la más reciente o tiene cambios sin subir
+            const ganarNuevo = (pendNuevo && !pendAnt) || (!(pendAnt && !pendNuevo) && tsNuevo >= tsAnt);
+            const base = ganarNuevo ? anterior : v;
+            const ganador = ganarNuevo ? v : anterior;
+
+            mapaVentasUnicas.set(clave, {
+                ...base,
+                ...ganador,
+                id: clave,
+                doc_id: clave,
                 folio: clave,
-                detalles: v.detalles || anterior.detalles || v.items || anterior.items,
-                created: v.created || anterior.created
+                detalles: ganador.detalles || base.detalles || ganador.items || base.items,
+                created: ganador.created || base.created
             });
         }
     }
@@ -9153,7 +9431,7 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
             }
 
             let idLimpio = String(v.doc_id || v.id || '');
-            let textoBuscable = `${idLimpio} ${v.fecha||''} ${clientStr} ${v.metodo||''} ${productosStr}`.toLowerCase();
+            let textoBuscable = `${idLimpio} ${v.fecha || ''} ${clientStr} ${v.metodo || ''} ${productosStr}`.toLowerCase();
             return terms.every(t => textoBuscable.includes(t));
         });
     }
@@ -9163,16 +9441,15 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
         const obtenerTiempo = (ticket) => {
             if (ticket.created) return new Date(ticket.created).getTime();
             let idLimpio = String(ticket.doc_id || ticket.id || '');
-            if (/^\d{13,}/.test(idLimpio)) return parseInt(idLimpio.substring(0, 13));
+            if (/^\d{13,}/.test(idLimpio)) return parseInt(idLimpio.substring(0, 13), 10);
             let tiempoEscrito = new Date(`${ticket.fecha} ${ticket.hora}`).getTime();
             return isNaN(tiempoEscrito) ? 0 : tiempoEscrito;
         };
         return obtenerTiempo(a) - obtenerTiempo(b);
     });
 
-    // Guardamos el ID del ticket que estás mirando actualmente
-    let ticketIdActual = (typeof currentVisorPos !== 'undefined' && currentVisorPos >= 0 && visorIndices && visorIndices[currentVisorPos]) 
-        ? String(visorIndices[currentVisorPos].id || visorIndices[currentVisorPos].doc_id) 
+    let ticketIdActual = (typeof currentVisorPos !== 'undefined' && currentVisorPos >= 0 && visorIndices && visorIndices[currentVisorPos])
+        ? String(visorIndices[currentVisorPos].id || visorIndices[currentVisorPos].doc_id)
         : null;
 
     visorIndices = resultado.map((v, idx) => {
@@ -9182,13 +9459,12 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
     });
 
     if (visorIndices.length === 0) {
-        let counter = document.getElementById('visor_counter'); if(counter) counter.innerText = "0 / 0";
-        let vFecha = document.getElementById('visor_fecha'); if(vFecha) vFecha.innerText = "Vacío";
-        let vItems = document.getElementById('visor_items'); if(vItems) vItems.innerHTML = `<tr><td colspan="3">N/A</td></tr>`;
-        let vTotal = document.getElementById('visor_total'); if(vTotal) vTotal.innerText = "0.00";
-        let btnAnular = document.getElementById('btn_anular_visor'); if(btnAnular) btnAnular.disabled = true;
+        let counter = document.getElementById('visor_counter'); if (counter) counter.innerText = "0 / 0";
+        let vFecha = document.getElementById('visor_fecha'); if (vFecha) vFecha.innerText = "Vacío";
+        let vItems = document.getElementById('visor_items'); if (vItems) vItems.innerHTML = `<tr><td colspan="3">N/A</td></tr>`;
+        let vTotal = document.getElementById('visor_total'); if (vTotal) vTotal.innerText = "0.00";
+        let btnAnular = document.getElementById('btn_anular_visor'); if (btnAnular) btnAnular.disabled = true;
     } else {
-        // 🛡️ MEMORIA DE NAVEGACIÓN: Si estás navegando, conserva tu posición y no te saltes al último ticket
         if (!forzarUltimoTicket && ticketIdActual) {
             let posEncontrada = visorIndices.findIndex(x => String(x.id || x.doc_id) === ticketIdActual);
             currentVisorPos = (posEncontrada !== -1) ? posEncontrada : (visorIndices.length - 1);
@@ -9198,7 +9474,6 @@ async function filtrarVisorTickets(forzarUltimoTicket = false) {
         if (typeof renderVisorActivo === 'function') renderVisorActivo();
     }
 }
-
 function navVisor(dir) { 
     let n = currentVisorPos + dir; 
     if(n >= 0 && n < visorIndices.length) { 
@@ -9318,473 +9593,9 @@ function renderVisorActivo() {
     }
 }
 
-// ====================================================================
-// 🗑️ ANULAR VENTA DESDE EL VISOR (CON ESCUDO ANTI-SOBREESCRITURA)
-window.anularVentaVisor = async function() {
-    let vVisor = (typeof visorIndices !== 'undefined' && typeof currentVisorPos !== 'undefined') ? visorIndices[currentVisorPos] : null;
-    if (!vVisor) { alert("❌ No se encontró la venta en pantalla."); return; }
 
-    let vReal = (typeof ventas !== 'undefined') ? (ventas.find(v => String(v.id) === String(vVisor.id)) || vVisor) : vVisor;
-    if (vReal.anulada) { alert("⚠️ Esta venta ya está anulada completamente."); return; }
 
-    if (!confirm("¿Anular esta venta?\n\nSe devolverá el stock, se ajustará el dinero en caja y se descontará la deuda del cliente (si aplica).")) { return; }
 
-    // 🛡️ 1. BLOQUEO VISUAL ANTI-DOBLE CLIC
-    let modal = document.getElementById('modalVisor');
-    if (modal) modal.style.opacity = '0.5';
-
-    try {
-        console.log("🔴 ANULANDO VENTA COMPLETA:", vReal);
-        let folioRealVenta = String(vReal.folio || vReal.doc_id || vReal.id || '');
-
-        // =====================================================
-        // 2. DEVOLUCIÓN DE INVENTARIO Y KÁRDEX DIRECTO
-        // =====================================================
-        if (Array.isArray(vReal.detalles) && vReal.detalles.length > 0) {
-            for (let d of vReal.detalles) {
-                let cantidad = parseFloat(d.can) || 0;
-                if (cantidad <= 0) continue;
-
-                let sucursalVenta = vReal.sucursal || (typeof sucursalActual !== "undefined" ? sucursalActual : "Matriz");
-                let codigoVenta = String(d.cod || d.codigo || "");
-                let productoOriginal = (typeof inv !== 'undefined' && inv[codigoVenta]) ? inv[codigoVenta] : null;
-                
-                let codMaestro = d.cod_maestro || (productoOriginal ? (productoOriginal.cod_maestro || productoOriginal.grupo || codigoVenta) : codigoVenta);
-                codMaestro = String(codMaestro);
-
-                if (typeof inv !== 'undefined') {
-                    if (!inv[codMaestro] && inv[codigoVenta]) codMaestro = codigoVenta;
-                    if (!inv[codMaestro]) continue;
-                }
-
-                let producto = inv[codMaestro];
-                let stockAntes = parseFloat(producto.stock?.[sucursalVenta] || producto.stock || producto.existencia || 0);
-                let stockDespues = parseFloat((stockAntes + cantidad).toFixed(3));
-
-                if (typeof inv !== 'undefined') {
-                    if (!producto.stock || typeof producto.stock !== "object") producto.stock = {};
-                    producto.stock[sucursalVenta] = stockDespues;
-                    if (window.dbLocal && dbLocal.inventario) dbLocal.inventario.put(producto).catch(()=>{});
-                }
-
-                let idKardexAnula = Date.now() + Math.floor(Math.random() * 1000);
-                let precioUnit = d.subtotal ? (d.subtotal / cantidad) : (parseFloat(d.pv) || 0);
-
-                let movKardex = {
-                    id: idKardexAnula,
-                    doc_id: String(idKardexAnula),
-                    fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0],
-                    hora: new Date().toLocaleTimeString(),
-                    codigo: codMaestro,
-                    nombre: d.nom || producto.nom,
-                    tipo: 'ANULACIÓN',
-                    cantidad: cantidad,
-                    stock_antes: stockAntes,
-                    stock_despues: stockDespues,
-                    precio: precioUnit,
-                    costo: parseFloat(producto.costo || 0),
-                    sucursal: sucursalVenta,
-                    cajero: typeof usuarioActual !== 'undefined' ? usuarioActual : 'Admin',
-                    id_venta: folioRealVenta 
-                };
-
-                if (Array.isArray(window.historialKardex)) window.historialKardex.unshift(movKardex);
-                if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(movKardex);
-                if (typeof pb !== 'undefined') pb.collection('kardex').create({ doc_id: String(idKardexAnula), data: movKardex }, { requestKey: null }).catch(()=>{});
-                window.kardexIndexado = null; 
-
-                if (typeof pb !== "undefined" && codMaestro) {
-                    try {
-                        let pbId = String(codMaestro);
-                        if (pbId.length !== 15) {
-                            let pNube = await pb.collection("inventario").getFirstListItem(`doc_id="${pbId}"`);
-                            if (pNube && pNube.id) pbId = pNube.id;
-                        }
-                        let pNube = await pb.collection("inventario").getOne(pbId);
-                        if (pNube && pNube.data) {
-                            if (!pNube.data.stock) pNube.data.stock = {};
-                            pNube.data.stock[sucursalVenta] = (parseFloat(pNube.data.stock[sucursalVenta]) || 0) + cantidad;
-                            pNube.data.updatedAt = Date.now();
-                            await pb.collection("inventario").update(pNube.id, pNube, {requestKey: null});
-                        }
-                    } catch (e) { console.warn("❌ Error PB inventario anulación async:", e); }
-                }
-            }
-        }
-
-        // =====================================================
-        // 3. CAZADOR EXACTO DE CRÉDITO Y AJUSTE DE SALDO (⚡ AHORA CON DELTA)
-        // =====================================================
-        let montoCreditoExacto = 0;
-        let idCliente = String(vReal.cliente_tel || vReal.cliente || vReal.cli || vReal.nom_cliente || vReal.nom || "").trim();
-
-        if (vReal.pagos && vReal.pagos.length > 0) {
-            vReal.pagos.forEach(p => {
-                let m = String(p.metodo || "").toLowerCase();
-                if (m.includes("crédito") || m.includes("credito")) montoCreditoExacto += (parseFloat(p.montoAplicado) || 0);
-            });
-        } else {
-            let met = String(vReal.metodo || "").toLowerCase();
-            if (met.includes("crédito") || met.includes("credito")) montoCreditoExacto = parseFloat(vReal.total) || 0;
-        }
-
-        if (montoCreditoExacto > 0 && idCliente && typeof clientes !== "undefined") {
-            let claveCliente = clientes[idCliente] ? idCliente : Object.keys(clientes).find(k => k === idCliente || String(clientes[k].nom).trim() === idCliente || String(clientes[k].tel).trim() === idCliente);
-            if (claveCliente && clientes[claveCliente]) {
-                let c = clientes[claveCliente];
-                
-                let nuevoHistorial = {
-                    id_venta: folioRealVenta,
-                    fecha: typeof getFechaLocal === "function" ? getFechaLocal() : new Date().toISOString().split("T")[0],
-                    hora: new Date().toLocaleTimeString(),
-                    tipo: "Abono (Anulación de Compra)",
-                    monto: montoCreditoExacto,
-                    detalle: `Cancelación Ticket #${folioRealVenta}`
-                };
-
-                if (typeof pb !== "undefined") {
-                    try {
-                        let clNube = await pb.collection("clientes").getFirstListItem(`doc_id="${claveCliente}"`);
-                        
-                        let saldoRealNube = parseFloat(clNube.data.saldo) || 0;
-                        clNube.data.saldo = parseFloat(Math.max(0, saldoRealNube - montoCreditoExacto).toFixed(2));
-                        
-                        if (!Array.isArray(clNube.data.historial)) clNube.data.historial = [];
-                        clNube.data.historial.push(nuevoHistorial);
-                        
-                        await pb.collection("clientes").update(clNube.id, clNube, {requestKey: null});
-                        
-                        c.saldo = clNube.data.saldo;
-                        c.historial = clNube.data.historial;
-                        try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch (e) {}
-
-                    } catch(e) { console.warn("Error restando deuda cliente PB", e); }
-                } else {
-                    c.saldo = parseFloat(Math.max(0, (parseFloat(c.saldo) || 0) - montoCreditoExacto).toFixed(2));
-                    if (!Array.isArray(c.historial)) c.historial = [];
-                    c.historial.push(nuevoHistorial);
-                    try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch (e) {}
-                }
-            }
-        }
-
-        // =====================================================
-        // 4. FLUJO DE CAJA (Efectivo y Tarjetas)
-        // =====================================================
-        let efectivoADescontar = 0;
-        let creditoADescontar = 0;
-        let incluyoTarjeta = false;
-
-        if (typeof window.actualizarAcumuladorSesion === 'function') {
-            if (vReal.pagos && vReal.pagos.length > 0) {
-                vReal.pagos.forEach(p => {
-                    let m = String(p.metodo || "").toLowerCase();
-                    let amt = parseFloat(p.montoAplicado) || 0;
-                    if (m.includes('crédito') || m.includes('credito')) {
-                        creditoADescontar += amt;
-                    } else if (m.includes('tarjeta')) {
-                        incluyoTarjeta = true;
-                        efectivoADescontar += (amt * 0.95);
-                    } else {
-                        efectivoADescontar += amt;
-                    }
-                });
-            } else {
-                let m = String(vReal.metodo || "").toLowerCase();
-                let tot = parseFloat(vReal.total) || 0;
-                if (m.includes('crédito') || m.includes('credito')) {
-                    creditoADescontar += tot;
-                } else if (m.includes('tarjeta')) {
-                    incluyoTarjeta = true;
-                    efectivoADescontar += (tot * 0.95);
-                } else {
-                    efectivoADescontar += tot;
-                }
-            }
-
-            if (efectivoADescontar > 0) window.actualizarAcumuladorSesion('anulacion_venta_efectivo', efectivoADescontar);
-            if (creditoADescontar > 0) window.actualizarAcumuladorSesion('anulacion_credito', creditoADescontar);
-        }
-
-        // =====================================================
-        // 5. SINCRONIZACIÓN ESTRICTA DE LA VENTA (⚡ LA CURA ZOMBIE)
-        // =====================================================
-        vReal.anulada = true;
-        vReal.sync_pendiente = true;
-        vVisor.anulada = true;
-        
-        if (typeof ventas !== 'undefined') {
-            let indiceVenta = ventas.findIndex(v => String(v.id) === folioRealVenta || String(v.folio) === folioRealVenta);
-            if (indiceVenta !== -1) ventas[indiceVenta].anulada = true;
-            try { localStorage.setItem("pos_ventas_v6", JSON.stringify(ventas)); } catch (e) {}
-        }
-        
-        if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(vReal);
-
-        if (typeof pb !== "undefined") {
-            try {
-                let pbId = vReal.pb_record_id || folioRealVenta;
-                if (!pbId || pbId.length !== 15) {
-                    let res = await pb.collection("ventas").getFirstListItem(`doc_id='${folioRealVenta}'`, { requestKey: null });
-                    if (res) pbId = res.id;
-                }
-                
-                await pb.collection("ventas").update(pbId, { data: vReal }, { requestKey: null });
-                
-                vReal.sync_pendiente = false;
-                if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(vReal);
-
-            } catch (errNube) { 
-                console.warn("⚠️ Error subiendo la anulación, queda a cargo del Fantasma:", errNube); 
-            } finally {
-                let btn = document.getElementById('btn_anular_visor') || document.getElementById('btn_anular_ticket');
-                if (btn) {
-                    btn.disabled = false;
-                    btn.innerText = (vReal && vReal.anulada) ? "❌ ANULADA" : "🔴 ANULAR";
-                }
-            }
-        }
-
-        if (typeof actualizarAcumuladorDiario === "function") {
-            try { actualizarAcumuladorDiario(vReal, true); } catch (e) {}
-        }
-
-        // =====================================================
-        // 6. MENSAJES Y REFRESCO VISUAL
-        // =====================================================
-        let mensajeFinal = "✅ Venta anulada correctamente.\n\n📦 El stock fue devuelto y los saldos fueron ajustados.";
-        if (efectivoADescontar > 0) {
-            mensajeFinal += `\n\n💵 ENTREGAR EN EFECTIVO AL CLIENTE: $${efectivoADescontar.toFixed(2)}`;
-            if (incluyoTarjeta) mensajeFinal += `\n(Se aplicó retención del 5% por comisión bancaria de tarjeta).`;
-        }
-        alert(mensajeFinal);
-
-        if (typeof filtrarVisorTickets === 'function') {
-            await filtrarVisorTickets(); 
-        } else if (typeof renderVisorActivo === 'function') {
-            renderVisorActivo();
-        }
-
-        if (typeof renderCorte === "function") renderCorte();
-        if (typeof renderTablaInventario === "function") renderTablaInventario();
-        if (typeof renderClientes === "function") renderClientes();
-
-    } catch(err) {
-        console.error("Error al anular la venta:", err);
-    } finally {
-        if (modal) modal.style.opacity = '1';
-    }
-};
-
-window.devolverArticuloVisor = async function(indexDetalle, idVentaForzado) {
-    // 🛡️ 1. BLOQUEO VISUAL ANTI-DOBLE CLIC
-    let modal = document.getElementById('modalVisor');
-    if (modal) modal.style.opacity = '0.5';
-
-    try {
-        let vEstatica = (typeof visorIndices !== 'undefined' && typeof currentVisorPos !== 'undefined') ? visorIndices[currentVisorPos] : null;
-        if (!vEstatica) throw new Error("No hay ticket en el visor.");
-
-        // Crear una copia profunda e independiente para que el radar no nos la cambie en medio del proceso
-        let vActual = JSON.parse(JSON.stringify(vEstatica));
-
-        if (vActual.anulada) {
-            alert("⚠️ Esta venta ya está completamente anulada.");
-            return;
-        }
-
-        let detallesArray = vActual.detalles || vActual.items || [];
-        let d = detallesArray[indexDetalle];
-        if (!d) return;
-
-        let canDisponible = parseFloat(d.can || 0);
-        if (canDisponible <= 0) {
-            alert("⚠️ Este artículo ya fue devuelto en su totalidad.");
-            return;
-        }
-
-        // 2. PEDIR DATOS
-        let c = parseFloat(prompt(`Devolver "${d.nom}" (Max: ${canDisponible}):`, String(canDisponible))); 
-        if (isNaN(c) || c <= 0) return;
-        if (c > canDisponible) {
-            alert(`⚠️ No puedes devolver más de ${canDisponible}.`);
-            return;
-        }
-
-        let precioUnitario = d.subtotal && canDisponible > 0 ? (d.subtotal / canDisponible) : (parseFloat(d.pv) || 0);
-        let m = parseFloat((c * precioUnitario).toFixed(2)); 
-
-        if (!confirm(`¿Confirmas la devolución de ${c} ud(s) por $${m.toFixed(2)}?`)) return;
-
-        // 3. ACTUALIZAR TICKET
-        d.can = parseFloat((canDisponible - c).toFixed(3)); 
-        d.subtotal = parseFloat((Math.max(0, (d.subtotal || 0) - m)).toFixed(2)); 
-        vActual.total = parseFloat((Math.max(0, (vActual.total || 0) - m)).toFixed(2)); 
-
-        let quedaMercancia = detallesArray.some(item => parseFloat(item.can || 0) > 0);
-        if (!quedaMercancia || vActual.total <= 0) { 
-            vActual.anulada = true; 
-            vActual.total = 0; 
-        }
-        vActual.detalles = detallesArray;
-
-        // 4. INVENTARIO
-        let sucursalVenta = vActual.sucursal || (typeof sucursalActual !== 'undefined' ? sucursalActual : 'Matriz');
-        let pOriginal = (typeof inv !== 'undefined' && inv[d.cod]) ? inv[d.cod] : {}; 
-        let codMaestro = d.cod_maestro || (pOriginal.grupo && inv[pOriginal.grupo] ? pOriginal.grupo : d.cod);
-        let pMaestro = (typeof inv !== 'undefined' && inv[codMaestro]) ? inv[codMaestro] : pOriginal;
-
-        let stockAntesReal = parseFloat(pMaestro.stock?.[sucursalVenta] || pMaestro.stock || pMaestro.existencia || 0);
-        let stockDespuesReal = parseFloat((stockAntesReal + c).toFixed(3));
-
-        if (typeof inv !== 'undefined' && inv[codMaestro]) { 
-            if (!inv[codMaestro].stock) inv[codMaestro].stock = {}; 
-            inv[codMaestro].stock[sucursalVenta] = stockDespuesReal; 
-            if (window.dbLocal && dbLocal.inventario) dbLocal.inventario.put(inv[codMaestro]).catch(()=>{});
-        }
-
-        // 5. REGISTRO EN KÁRDEX (Inyección Directa para asegurar el Folio)
-        let folioRealVenta = String(vActual.folio || vActual.doc_id || vActual.id || '');
-        let idKardexDev = Date.now() + Math.floor(Math.random() * 1000);
-        
-        let movKardex = {
-            id: idKardexDev,
-            doc_id: String(idKardexDev),
-            fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0],
-            hora: new Date().toLocaleTimeString(),
-            codigo: String(codMaestro || d.cod || ''),
-            nombre: d.nom || 'Producto',
-            tipo: 'ANULACIÓN',
-            cantidad: c,
-            stock_antes: stockAntesReal,
-            stock_despues: stockDespuesReal,
-            precio: precioUnitario,
-            costo: parseFloat(pMaestro.costo || 0),
-            sucursal: sucursalVenta,
-            cajero: typeof usuarioActual !== 'undefined' ? usuarioActual : 'Admin',
-            id_venta: folioRealVenta // Aseguramos que el Folio se guarde
-        };
-
-        if (Array.isArray(window.historialKardex)) window.historialKardex.unshift(movKardex);
-        if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(movKardex);
-        if (typeof pb !== 'undefined') pb.collection('kardex').create({ doc_id: String(idKardexDev), data: movKardex }, { requestKey: null }).catch(()=>{});
-        window.kardexIndexado = null;
-
-        // =====================================================
-        // 6. CAZADOR DE CRÉDITO Y FLUJO DE CAJA (PARCIAL)
-        // =====================================================
-        let idCliente = String(vActual.cliente_tel || vActual.cliente || vActual.cli || vActual.nom_cliente || vActual.nom || "").trim();
-        let esCredito = false;
-
-        // Detectar si la venta original involucró crédito
-        if (vActual.pagos && vActual.pagos.length > 0) {
-            esCredito = vActual.pagos.some(p => String(p.metodo || "").toLowerCase().includes("crédito") || String(p.metodo || "").toLowerCase().includes("credito"));
-        } else {
-            esCredito = String(vActual.metodo || "").toLowerCase().includes("crédito") || String(vActual.metodo || "").toLowerCase().includes("credito");
-        }
-
-        if (esCredito && idCliente && typeof clientes !== "undefined") {
-            let claveCliente = clientes[idCliente] ? idCliente : Object.keys(clientes).find(k => k === idCliente || String(clientes[k].nom).trim() === idCliente || String(clientes[k].tel).trim() === idCliente);
-            
-            if (claveCliente && clientes[claveCliente]) {
-                let cli = clientes[claveCliente];
-                
-                let nuevoHistorial = {
-                    id_venta: folioRealVenta,
-                    fecha: typeof getFechaLocal === "function" ? getFechaLocal() : new Date().toISOString().split("T")[0],
-                    hora: new Date().toLocaleTimeString(),
-                    tipo: "Abono (Devolución Parcial)",
-                    monto: m,
-                    detalle: `Devolución: ${c}x ${d.nom} (Ticket #${folioRealVenta})`
-                };
-
-                if (typeof pb !== "undefined") {
-                    try {
-                        let clNube = await pb.collection("clientes").getFirstListItem(`doc_id="${claveCliente}"`);
-                        
-                        // 🌟 BLINDAJE DELTA: Restamos el monto parcial directo en la nube
-                        let saldoRealNube = parseFloat(clNube.data.saldo) || 0;
-                        clNube.data.saldo = parseFloat(Math.max(0, saldoRealNube - m).toFixed(2));
-                        
-                        if (!Array.isArray(clNube.data.historial)) clNube.data.historial = [];
-                        clNube.data.historial.push(nuevoHistorial);
-                        
-                        await pb.collection("clientes").update(clNube.id, clNube, {requestKey: null});
-                        
-                        // Empatar local
-                        cli.saldo = clNube.data.saldo;
-                        cli.historial = clNube.data.historial;
-                        try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch (e) {}
-                    } catch(e) { console.warn("Error restando deuda parcial en PB", e); }
-                } else {
-                    // Modo Offline
-                    cli.saldo = parseFloat(Math.max(0, (parseFloat(cli.saldo) || 0) - m).toFixed(2));
-                    if (!Array.isArray(cli.historial)) cli.historial = [];
-                    cli.historial.push(nuevoHistorial);
-                    try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch (e) {}
-                }
-            }
-        } else {
-            // SI FUE EN EFECTIVO O TARJETA: Registramos el retiro de dinero de la caja
-            let nm = { 
-                id: Date.now(), fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0], 
-                hora: new Date().toLocaleTimeString(), cajero: (typeof usuarioActual !== 'undefined' ? usuarioActual : 'Admin'), 
-                sucursal: sucursalVenta, tipo: 'Retiro', monto: m, 
-                motivo: `DEVOL. EFECTIVO: ${d.nom}`, id_venta_origen: folioRealVenta 
-            };
-            if (typeof window.actualizarAcumuladorSesion === 'function') window.actualizarAcumuladorSesion('retiro', m);
-            if (typeof movimientos !== 'undefined') { 
-                movimientos.push(nm); 
-                try { localStorage.setItem("pos_movimientos_v1", JSON.stringify(movimientos)); } catch(e){} 
-            }
-        }
-        // 🛡️ 7. SINCRONIZACIÓN ESTRICTA (ELIMINA EL EFECTO FANTASMA)
-        vActual.sync_pendiente = true; // 🛡️ Activamos el escudo fantasma
-
-        // Guardar local primero
-        if (typeof ventas !== 'undefined' && Array.isArray(ventas)) {
-            let idx = ventas.findIndex(x => String(x.id) === folioRealVenta || String(x.folio) === folioRealVenta);
-            if (idx !== -1) ventas[idx] = vActual;
-            try { localStorage.setItem("pos_ventas_v6", JSON.stringify(ventas)); } catch(e){}
-        }
-        if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(vActual);
-
-        // Obligar a la nube a guardarlo
-        if (typeof pb !== 'undefined') {
-            try {
-                let pbId = vActual.pb_record_id || folioRealVenta;
-                if (!pbId || pbId.length !== 15) {
-                    let res = await pb.collection("ventas").getFirstListItem(`doc_id="${folioRealVenta}" || folio="${folioRealVenta}"`, {requestKey: null});
-                    if(res) pbId = res.id;
-                }
-                
-                // Actualizamos la nube
-                await pb.collection("ventas").update(pbId, { data: vActual }, { requestKey: null });
-                
-                // Si la nube acepta, quitamos el pendiente localmente
-                vActual.sync_pendiente = false;
-                if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(vActual);
-
-            } catch(e) { 
-                console.warn("⚠️ PB rechazó la devolución instantánea. Queda a cargo del Sincronizador Fantasma.", e); 
-            }
-        }
-
-        // 🛡️ 8. FORZAR RECARGA COMPLETA DE LA INTERFAZ
-        // Esto equivale a presionar F5, pero solo recarga el visor de tickets
-        if (typeof filtrarVisorTickets === 'function') {
-            await filtrarVisorTickets(); 
-        } else if (typeof renderVisorActivo === 'function') {
-            renderVisorActivo();
-        }
-        
-    } catch (error) {
-        console.error("Error en devolución:", error);
-    } finally {
-        // Quitar el bloqueo visual
-        if (modal) modal.style.opacity = '1';
-    }
-};
 // Visor Compras
 let visorComprasIndices = []; let currentVisorCompraPos = 0;
 async function abrirVisorCompras() { 
@@ -9792,6 +9603,9 @@ async function abrirVisorCompras() {
     if (document.getElementById('visor_compras_date')) document.getElementById('visor_compras_date').value = getFechaLocal();
     filtrarVisorCompras(); document.getElementById('modalVisorCompras').style.display = 'block'; 
 }
+
+
+
 function filtrarVisorCompras() {
     let t = document.getElementById('visor_compras_search') ? document.getElementById('visor_compras_search').value.toLowerCase().trim() : ''; 
     let d = document.getElementById('visor_compras_date') ? document.getElementById('visor_compras_date').value : '';
@@ -10626,7 +10440,6 @@ function parsearFechaHoraKardex(reg) {
 let isCargandoKardex = false;
 
 window.cargarHistorialKardex = async function() {
-    // 🛑 CANDADO: Si ya se está descargando, bloqueamos llamadas duplicadas
     if (isCargandoKardex) return;
     isCargandoKardex = true;
 
@@ -10635,29 +10448,68 @@ window.cargarHistorialKardex = async function() {
         let listaSegura = [];
         let pagina = 1;
         let totalPaginas = 1;
-        
-        // Tope máximo de 2 páginas (1,000 movimientos recientes) para cuidar RAM y red
+
         while (pagina <= totalPaginas && pagina <= 2) {
-            let res = await pb.collection('kardex').getList(pagina, 500, { 
-                sort: '-created', 
-                requestKey: null 
+            let res = await pb.collection('kardex').getList(pagina, 500, {
+                sort: '-created',
+                requestKey: null
             });
             totalPaginas = res.totalPages;
-            
+
             res.items.forEach(r => {
-                let d = (r.data && typeof r.data === 'object') ? r.data : r;
-                d.pb_id = r.id; 
+                let d = (r.data && typeof r.data === 'object') ? { ...r.data } : { ...r };
+                let idFinal = String(d.id || d.doc_id || r.doc_id || r.id || '').trim();
+                if (!idFinal) return; // Evita cualquier DataError en IndexedDB
+
+                d.id = idFinal;
+                d.doc_id = String(d.doc_id || r.doc_id || idFinal).trim();
+                d.pb_id = r.id;
+                d.created = r.created || d.created;
+                d.sync_pendiente = false;
+
+                if (typeof window.preprocesarMovimientoKardex === 'function') {
+                    d = window.preprocesarMovimientoKardex(d) || d;
+                }
                 listaSegura.push(d);
             });
             pagina++;
         }
 
         if (window.dbLocal && dbLocal.kardex && listaSegura.length > 0) {
-            await dbLocal.kardex.bulkPut(listaSegura);
+            // Proteger movimientos locales que aún no suben o están marcados como calculados localmente
+            const pendientesLocales = await dbLocal.kardex
+                .filter(k => k && (k.sync_pendiente === true || k.calculado_local === true))
+                .toArray()
+                .catch(() => []);
+
+            const mapaLocalProt = new Map();
+            pendientesLocales.forEach(k => {
+                const key = String(k.doc_id || k.id || '').trim();
+                if (key) mapaLocalProt.set(key, k);
+            });
+
+            const loteParaDisco = listaSegura.filter(d => !mapaLocalProt.has(String(d.id)));
+            if (loteParaDisco.length > 0) {
+                await dbLocal.kardex.bulkPut(loteParaDisco);
+            }
+
+            // Combinar pendientes locales arriba + registros descargados
+            const idsEnNube = new Set(listaSegura.map(d => String(d.id)));
+            const soloLocales = pendientesLocales.filter(k => !idsEnNube.has(String(k.doc_id || k.id)));
+            listaSegura = [
+                ...soloLocales,
+                ...listaSegura.map(d => mapaLocalProt.get(String(d.id)) || d)
+            ];
         }
-        
-        window.historialKardex = listaSegura.slice(0, 200); 
+
+        window.historialKardex = listaSegura.slice(0, 200);
+        window.kardexIndexado = null;
         console.log(`📊 Historial de Kardex listo. Registros activos: ${window.historialKardex.length}`);
+
+        // Recalcular automáticamente si llegaron movimientos de otros dispositivos
+        if (typeof window.recalcularKardexCalculadoLocal === 'function') {
+            await window.recalcularKardexCalculadoLocal();
+        }
 
         if (typeof filtrarKardex === 'function' && typeof tabActual !== 'undefined' && tabActual === 'k-tab') {
             filtrarKardex();
@@ -10666,7 +10518,7 @@ window.cargarHistorialKardex = async function() {
     } catch (error) {
         console.error("⚠️ Error descargando historial de Kardex:", error);
     } finally {
-        isCargandoKardex = false; // Liberamos el candado
+        isCargandoKardex = false;
     }
 };
 
@@ -12506,108 +12358,254 @@ async function guardarCompraMixtaFinal() {
 /// ======================================================================
 // 🕵️ MÓDULO DE INVENTARIO CIEGO (FASE 2: ADMINISTRADOR)
 // ======================================================================
+// ======================================================================
+// 🕵️ MÓDULO DE INVENTARIO CIEGO (FASE 2: ADMINISTRADOR + SYNC NUBE)
+// ======================================================================
 let sesionesPendientesGlobales = [];
 let sesionEnRevisionActiva = null; 
 let filtroAuditoriaActual = 'faltante'; 
-function cargarBorradoresPendientes() {
+let _sincronizandoAuditorias = false;
+
+// 🔄 Helper de sincronización bidireccional (LocalStorage <-> PocketBase)
+async function _sincronizarSesionCiegaNube(sesion, eliminar = false) {
+    if (typeof pb === 'undefined' || !pb) return false;
+    const docId = `SESION_CIEGA_${sesion.id}`;
+
     try {
-        let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
-        sesionesPendientesGlobales = pendientes; 
-
-        let tabla = document.getElementById('tablaAuditoriasAdmin'); 
-        if (!tabla) return;
-
-        // Limpiamos la tabla antes de dibujar para evitar duplicados
-        tabla.innerHTML = '';
-
-        let listaCajeros = [];
-        if (typeof usuariosData !== 'undefined' && usuariosData) {
-            for (let nombreUsuario in usuariosData) {
-                let datos = usuariosData[nombreUsuario];
-                if (datos && datos.sucursales_permitidas && datos.sucursales_permitidas.includes(sucursalActual)) {
-                    listaCajeros.push(nombreUsuario);
+        let negocioId = '';
+        try {
+            negocioId = (typeof negocioIdActual !== 'undefined' && negocioIdActual)
+                || localStorage.getItem('negocio_id')
+                || localStorage.getItem('pos_negocio_id')
+                || (pb.authStore && pb.authStore.model ? (pb.authStore.model.negocio_id || pb.authStore.model.id) : '')
+                || '';
+            if (!negocioId) {
+                const muestra = await pb.collection('historial_auditorias').getList(1, 1, { requestKey: null });
+                if (muestra.items && muestra.items[0] && muestra.items[0].negocio_id) {
+                    negocioId = muestra.items[0].negocio_id;
                 }
             }
+        } catch (e) {}
+
+        let existente = null;
+        try {
+            existente = await pb.collection('historial_auditorias').getFirstListItem(`doc_id="${docId}"`, { requestKey: null });
+        } catch (e) {}
+
+        if (eliminar) {
+            if (existente) {
+                await pb.collection('historial_auditorias').delete(existente.id, { requestKey: null });
+            }
+            return true;
         }
-        if (listaCajeros.length === 0) listaCajeros.push("Admin");
 
-        // Si realmente no hay nada guardado en la memoria
-        if (pendientes.length === 0) {
-            tabla.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:20px; color:#888;">📋 No hay inventarios pendientes de revisar.</td></tr>';
-            return;
+        const payloadData = {
+            ...sesion,
+            _pendienteSync: false,
+            updatedAt: sesion.updatedAt || Date.now()
+        };
+
+        if (existente) {
+            await pb.collection('historial_auditorias').update(existente.id, {
+                data: payloadData
+            }, { requestKey: null });
+        } else {
+            const nuevoRegistro = {
+                doc_id: docId,
+                data: payloadData
+            };
+            if (negocioId) nuevoRegistro.negocio_id = negocioId;
+            await pb.collection('historial_auditorias').create(nuevoRegistro, { requestKey: null });
+        }
+        return true;
+    } catch (err) {
+        console.warn("⚠️ Sin conexión o error al sincronizar auditoría en nube:", err);
+        return false;
+    }
+}
+
+async function _descargarYFusionarSesionesCiegas() {
+    if (typeof pb === 'undefined' || !pb || _sincronizandoAuditorias) return null;
+    _sincronizandoAuditorias = true;
+
+    try {
+        let locales = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
+
+        // 1. Subir primero cualquier conteo/cambio hecho sin internet
+        for (let i = 0; i < locales.length; i++) {
+            if (locales[i] && locales[i]._pendienteSync) {
+                const ok = await _sincronizarSesionCiegaNube(locales[i], false);
+                if (ok) locales[i]._pendienteSync = false;
+            }
         }
 
-        pendientes.forEach(b => {
-            if (!b || b.estado === 'Aplicado') return;
+        // 2. Descargar todas las sesiones activas desde PocketBase
+        const registrosNube = await pb.collection('historial_auditorias').getFullList({
+            filter: 'doc_id ~ "SESION_CIEGA_"',
+            sort: '-created',
+            requestKey: null
+        });
 
-            let opcionesCajeros = `<option value="">-- Asignar Revisor --</option>`;
-            listaCajeros.forEach(cajero => {
-                let selected = b.cajeroAsignado === cajero ? 'selected' : '';
-                opcionesCajeros += `<option value="${cajero}" ${selected}>${cajero}</option>`;
-            });
+        const mapaFusion = new Map();
 
-            // 🛡️ ESCUDO DE SEGURIDAD ABSOLUTO: Si el conteo no existe, vale 0 y no tumba el sistema
-            let totalArticulos = (b.conteo && Array.isArray(b.conteo)) ? b.conteo.length : 0;
+        // Cargamos las de la nube
+        registrosNube.forEach(reg => {
+            if (reg && reg.data && reg.data.id && reg.data.estado !== 'Aplicado') {
+                mapaFusion.set(String(reg.data.id), { ...reg.data, _pendienteSync: false });
+            }
+        });
 
-            let fila = document.createElement('tr');
-            fila.style.borderBottom = '1px solid #f1f3f5';
-            
-            fila.innerHTML = `
-                <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})">${b.fecha || ''} <br> <small>${b.hora || ''}</small></td>
-                <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})"><b>${b.cajeroOrigen || b.cajero || 'Desconocido'}</b></td>
-                <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})">${totalArticulos} Items</td>
-                <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})"><span style="background:#ffc107; color:#856404; padding:3px 8px; border-radius:10px; font-weight:bold; font-size:12px;">${b.estado || 'Pendiente'}</span></td>
-                <td>
-                    <select id="select_cajero_${b.id}" onchange="asignarRevisor(${b.id}, this.value)" style="padding:5px; border-radius:4px; max-width:150px;" ${b.estado === '2da Revisión Lista' ? 'disabled' : ''}>
-                        ${opcionesCajeros}
-                    </select>
-                </td>
-                <td style="text-align:center;">
-                    <button onclick="borrarAuditoriaIndividual(${b.id})" style="background:#dc3545; color:white; border:none; padding:5px 8px; border-radius:4px; cursor:pointer;" title="Eliminar reporte">✖</button>
-                </td>
-            `;
-            tabla.appendChild(fila);
+        // Conservamos locales que aún no suben o tienen cambios más recientes
+        locales.forEach(loc => {
+            if (!loc || !loc.id || loc.estado === 'Aplicado') return;
+            const key = String(loc.id);
+            const enNube = mapaFusion.get(key);
+            if (!enNube) {
+                if (loc._pendienteSync) mapaFusion.set(key, loc);
+            } else if ((loc.updatedAt || 0) > (enNube.updatedAt || 0)) {
+                mapaFusion.set(key, loc);
+            }
+        });
+
+        const fusionadas = Array.from(mapaFusion.values()).sort((a, b) => Number(b.id) - Number(a.id));
+        localStorage.setItem('pos_sesiones_inventario', JSON.stringify(fusionadas));
+        return fusionadas;
+    } catch (e) {
+        console.warn("⚠️ Modo offline en auditorías:", e);
+        return null;
+    } finally {
+        _sincronizandoAuditorias = false;
+    }
+}
+
+function _renderizarTablaBorradores(pendientes) {
+    // Filtramos por la sucursal actual (si la sesión tiene sucursal registrada)
+    const filtradas = pendientes.filter(b => {
+        if (!b || b.estado === 'Aplicado') return false;
+        if (!b.sucursal || typeof sucursalActual === 'undefined' || !sucursalActual) return true;
+        return b.sucursal === sucursalActual;
+    });
+
+    sesionesPendientesGlobales = filtradas;
+
+    let tabla = document.getElementById('tablaAuditoriasAdmin'); 
+    if (!tabla) return;
+
+    tabla.innerHTML = '';
+
+    let listaCajeros = [];
+    if (typeof usuariosData !== 'undefined' && usuariosData) {
+        for (let nombreUsuario in usuariosData) {
+            let datos = usuariosData[nombreUsuario];
+            if (datos && datos.sucursales_permitidas && datos.sucursales_permitidas.includes(sucursalActual)) {
+                listaCajeros.push(nombreUsuario);
+            }
+        }
+    }
+    if (listaCajeros.length === 0) listaCajeros.push("Admin");
+
+    if (filtradas.length === 0) {
+        tabla.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:20px; color:#888;">📋 No hay inventarios pendientes de revisar en esta sucursal.</td></tr>';
+        return;
+    }
+
+    filtradas.forEach(b => {
+        let opcionesCajeros = `<option value="">-- Asignar Revisor --</option>`;
+        listaCajeros.forEach(cajero => {
+            let selected = b.cajeroAsignado === cajero ? 'selected' : '';
+            opcionesCajeros += `<option value="${cajero}" ${selected}>${cajero}</option>`;
+        });
+
+        let totalArticulos = (b.conteo && Array.isArray(b.conteo)) ? b.conteo.length : 0;
+        let badgeSync = b._pendienteSync ? ' <span title="Pendiente de subir a nube" style="color:#fd7e14;">⏳</span>' : '';
+
+        let fila = document.createElement('tr');
+        fila.style.borderBottom = '1px solid #f1f3f5';
+        
+        fila.innerHTML = `
+            <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})">${b.fecha || ''} <br> <small>${b.hora || ''}</small></td>
+            <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})"><b>${b.cajeroOrigen || b.cajero || 'Desconocido'}</b>${badgeSync}</td>
+            <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})">${totalArticulos} Items</td>
+            <td style="cursor:pointer;" onclick="abrirAuditoriaDetalle(${b.id})"><span style="background:#ffc107; color:#856404; padding:3px 8px; border-radius:10px; font-weight:bold; font-size:12px;">${b.estado || 'Pendiente'}</span></td>
+            <td>
+                <select id="select_cajero_${b.id}" onchange="asignarRevisor(${b.id}, this.value)" style="padding:5px; border-radius:4px; max-width:150px;" ${b.estado === '2da Revisión Lista' ? 'disabled' : ''}>
+                    ${opcionesCajeros}
+                </select>
+            </td>
+            <td style="text-align:center;">
+                <button onclick="borrarAuditoriaIndividual(${b.id})" style="background:#dc3545; color:white; border:none; padding:5px 8px; border-radius:4px; cursor:pointer;" title="Eliminar reporte">✖</button>
+            </td>
+        `;
+        tabla.appendChild(fila);
+    });
+}
+
+function cargarBorradoresPendientes() {
+    try {
+        // 1. Pintado inmediato desde caché local
+        let locales = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
+        _renderizarTablaBorradores(locales);
+
+        // 2. Sincronización en segundo plano con PocketBase para ver reportes de otros dispositivos
+        _descargarYFusionarSesionesCiegas().then(fusionadas => {
+            if (fusionadas) {
+                _renderizarTablaBorradores(fusionadas);
+            }
         });
     } catch (error) {
         console.error("Error al renderizar el panel de auditorías:", error);
     }
 }
 
-function asignarRevisor(idBorrador, cajeroElegido) {
+async function asignarRevisor(idBorrador, cajeroElegido) {
     if (!cajeroElegido) return;
     let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
-    let index = pendientes.findIndex(b => b.id === idBorrador);
+    let index = pendientes.findIndex(b => String(b.id) === String(idBorrador));
 
     if (index !== -1) {
         pendientes[index].cajeroAsignado = cajeroElegido;
         pendientes[index].estado = 'Asignado'; 
+        pendientes[index].updatedAt = Date.now();
+        pendientes[index]._pendienteSync = true;
         localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes));
+        
+        _renderizarTablaBorradores(pendientes);
+        const ok = await _sincronizarSesionCiegaNube(pendientes[index], false);
+        if (ok) {
+            pendientes[index]._pendienteSync = false;
+            localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes));
+        }
         alert(`🎯 Auditoría asignada a ${cajeroElegido}`);
-        cargarBorradoresPendientes();
     }
 }
 
-function borrarAuditoriaIndividual(idBorrador) {
+async function borrarAuditoriaIndividual(idBorrador) {
     if (!confirm("⚠️ ¿Estás seguro de eliminar este reporte?")) return;
     let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
-    pendientes = pendientes.filter(b => b.id !== idBorrador);
+    pendientes = pendientes.filter(b => String(b.id) !== String(idBorrador));
     localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes));
 
-    if (sesionEnRevisionActiva && sesionEnRevisionActiva.id === idBorrador) {
+    if (sesionEnRevisionActiva && String(sesionEnRevisionActiva.id) === String(idBorrador)) {
         document.getElementById('panel_detalle_auditoria').style.display = 'none';
     }
-    cargarBorradoresPendientes();
+    _renderizarTablaBorradores(pendientes);
+    await _sincronizarSesionCiegaNube({ id: idBorrador }, true);
 }
 
-function limpiarTodasLasAuditorias() {
+async function limpiarTodasLasAuditorias() {
     if (!confirm("🚨 ¿Borrar todos los reportes pendientes?")) return;
+    let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
     localStorage.setItem('pos_sesiones_inventario', JSON.stringify([]));
     document.getElementById('panel_detalle_auditoria').style.display = 'none';
-    cargarBorradoresPendientes();
+    _renderizarTablaBorradores([]);
+
+    for (const s of pendientes) {
+        if (s && s.id) await _sincronizarSesionCiegaNube({ id: s.id }, true);
+    }
 }
 
 function abrirAuditoriaDetalle(idSesion) {
-    sesionEnRevisionActiva = sesionesPendientesGlobales.find(s => s.id === idSesion);
+    sesionEnRevisionActiva = sesionesPendientesGlobales.find(s => String(s.id) === String(idSesion));
     if (!sesionEnRevisionActiva) return;
 
     document.getElementById('titulo_detalle_auditoria').innerText = `Auditoría: ${sesionEnRevisionActiva.cajeroOrigen || 'Cajero'} (${sesionEnRevisionActiva.fecha})`;
@@ -12625,16 +12623,15 @@ function inyectarMatrizAuditoria() {
     let htmlTabla = "";
     let totalImpactoNeto = 0, costoTotalSistema = 0, costoTotalPerdido = 0;
     let exactos = 0, sobrantes = 0, faltantes = 0;
+    let sucAuditoria = sesionEnRevisionActiva.sucursal || sucursalActual;
 
-    // Nos aseguramos de que la memoria exista
     if (!window.memoriaFaltantes) window.memoriaFaltantes = new Set();
 
     sesionEnRevisionActiva.conteo.forEach((item, index) => {
         let prodSistema = inv[item.cod];
-        let stockVivoSistema = prodSistema ? ((prodSistema.stock && prodSistema.stock[sucursalActual]) || 0) : 0;
+        let stockVivoSistema = prodSistema ? ((prodSistema.stock && prodSistema.stock[sucAuditoria]) || 0) : 0;
         let costoProd = prodSistema ? (prodSistema.cos || 0) : 0;
 
-        // 📸 Usamos la foto congelada. Si por alguna razón es vieja y no la tiene, usamos el vivo.
         let stockBaseParaAuditoria = item.stock_congelado !== undefined ? item.stock_congelado : stockVivoSistema;
 
         let cantFisica = parseFloat(item.can_fisica) || 0;
@@ -12654,11 +12651,8 @@ function inyectarMatrizAuditoria() {
         if (tipo === filtroAuditoriaActual) {
             let colorDif = diferencia === 0 ? '#28a745' : (diferencia < 0 ? '#dc3545' : '#fd7e14');
             let textDif = diferencia > 0 ? `+${diferencia}` : diferencia;
-            
-            // 🧠 LEEMOS LA MEMORIA: ¿Este código ya estaba seleccionado antes?
             let estaMarcado = window.memoriaFaltantes.has(String(item.cod)) ? "checked" : "";
 
-            // 🔓 DIBUJAMOS LA CASILLA (Sin candados y conectada a la memoria)
             htmlTabla += `
                 <tr style="border-bottom:1px solid #eee;">
                     <td style="padding:12px; text-align:center;">
@@ -12688,6 +12682,7 @@ function inyectarMatrizAuditoria() {
     if (btnRevision) btnRevision.style.display = filtroAuditoriaActual !== 'exacto' && (faltantes > 0 || sobrantes > 0) ? 'inline-block' : 'none';
     if (btnAprobar) btnAprobar.style.display = 'inline-block';
 }
+
 function filtrarTablaAuditoria(tipo) {
     filtroAuditoriaActual = tipo;
     ['faltante', 'sobrante', 'exacto'].forEach(t => {
@@ -12704,38 +12699,43 @@ function seleccionarTodosAuditoria(value) {
     document.querySelectorAll('.chk_item_auditoria:not([disabled])').forEach(chk => chk.checked = value);
 }
 
-function mandarARevisionSecundaria() {
+async function mandarARevisionSecundaria() {
     let checkboxes = document.querySelectorAll('.chk_item_auditoria:checked');
     if(checkboxes.length === 0) return alert("⚠️ Selecciona las casillas de los productos que deseas mandar a recontar.");
 
     if(!confirm(`¿Deseas mandar estos ${checkboxes.length} artículos a una segunda revisión?`)) return;
 
-    // 🛡️ REFUERZO DE SEGURIDAD: Jalamos los datos más frescos de la memoria para no borrar al 'cajeroAsignado'
     let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
-    let index = pendientes.findIndex(b => b.id === sesionEnRevisionActiva.id);
+    let index = pendientes.findIndex(b => String(b.id) === String(sesionEnRevisionActiva.id));
 
     if (index !== -1) {
         checkboxes.forEach(chk => {
             let idx = parseInt(chk.getAttribute('data-index'));
             let itemMalo = sesionEnRevisionActiva.conteo[idx];
             
-            // Buscamos el producto exacto dentro del archivo fresco
             let itemEnFresco = pendientes[index].conteo.find(x => x.cod === itemMalo.cod);
             if (itemEnFresco) {
                 itemEnFresco.can_fisica = 0;
-                itemEnFresco.requiere_reconteo = true; // Colocamos la marca de auditoría
+                itemEnFresco.requiere_reconteo = true;
             }
         });
 
-        pendientes[index].estado = "Asignado"; // Mantiene el estado activo para el cajero
+        pendientes[index].estado = "Asignado";
+        pendientes[index].updatedAt = Date.now();
+        pendientes[index]._pendienteSync = true;
         localStorage.setItem("pos_sesiones_inventario", JSON.stringify(pendientes));
         
-        // Sincronizamos la memoria del Administrador
         sesionesPendientesGlobales = pendientes;
         sesionEnRevisionActiva = pendientes[index];
+
+        const ok = await _sincronizarSesionCiegaNube(pendientes[index], false);
+        if (ok) {
+            pendientes[index]._pendienteSync = false;
+            localStorage.setItem("pos_sesiones_inventario", JSON.stringify(pendientes));
+        }
     }
 
-    alert("🔍 Productos enviados a revisión secundaria.\nEl borrador se ha devuelto a la sección del cajero.");
+    alert("🔍 Productos enviados a revisión secundaria.\nEl borrador ya está disponible en el dispositivo del cajero.");
     document.getElementById('panel_detalle_auditoria').style.display = 'none';
     cargarBorradoresPendientes();
 }
@@ -12743,7 +12743,6 @@ function mandarARevisionSecundaria() {
 function aprobarYAjustarInventario() {
     if (!sesionEnRevisionActiva) return;
 
-    // Convertimos la función interna a 'async' para poder leer la nube producto por producto
     pedirPinOculto("🔒 Ingrese el PIN de Administrador para guardar:", async function(pass) {
         if (!pass) return; 
 
@@ -12756,6 +12755,7 @@ function aprobarYAjustarInventario() {
 
         let itemsAplicados = [];
         let conteoRestante = []; 
+        let sucObjetivo = sesionEnRevisionActiva.sucursal || sucursalActual;
 
         if (!window.memoriaFaltantes) window.memoriaFaltantes = new Set();
         let casillasVisibles = document.querySelectorAll('.chk_item_auditoria:checked');
@@ -12767,7 +12767,6 @@ function aprobarYAjustarInventario() {
             }
         });
 
-        // Usamos 'for..of' en lugar de 'forEach' para que la nube espere su turno correctamente
         for (let item of sesionEnRevisionActiva.conteo) {
             if (window.memoriaFaltantes.has(String(item.cod))) {
                 
@@ -12776,19 +12775,17 @@ function aprobarYAjustarInventario() {
                 let prod = inv[codMaestro] || pOriginal;
 
                 if (prod && prod.nom) {
-                    let stockActualEnVivo = prod.stock ? (parseFloat(prod.stock[sucursalActual]) || 0) : 0;
+                    let stockActualEnVivo = prod.stock ? (parseFloat(prod.stock[sucObjetivo]) || 0) : 0;
                     let stockCongelado = item.stock_congelado !== undefined ? parseFloat(item.stock_congelado) : stockActualEnVivo;
                     let conteoDelCajero = parseFloat(item.can_fisica) || 0;
                     
-                    // Esta matemática tuya es oro puro para el escudo
                     let ajusteMatematico = parseFloat((conteoDelCajero - stockCongelado).toFixed(3));
                     let stockFinalCalculado = parseFloat((stockActualEnVivo + ajusteMatematico).toFixed(3));
 
                     if (!prod.stock) prod.stock = {};
-                    prod.stock[sucursalActual] = stockFinalCalculado;
+                    prod.stock[sucObjetivo] = stockFinalCalculado;
                     prod.updatedAt = Date.now();
 
-                    // 🌟 ESCUDO ANTI-SOBREESCRITURA (En segundo plano ⚡)
                     if (typeof pb !== 'undefined' && codMaestro) {
                         (async () => {
                             try {
@@ -12797,8 +12794,7 @@ function aprobarYAjustarInventario() {
                                 
                                 if (pNube.data) {
                                     if (!pNube.data.stock) pNube.data.stock = {};
-                                    // Sumamos o restamos el ajuste matemático al stock que tenga la nube en ese instante
-                                    pNube.data.stock[sucursalActual] = (parseFloat(pNube.data.stock[sucursalActual]) || 0) + ajusteMatematico;
+                                    pNube.data.stock[sucObjetivo] = (parseFloat(pNube.data.stock[sucObjetivo]) || 0) + ajusteMatematico;
                                     pNube.data.updatedAt = Date.now();
                                     
                                     await pb.collection('inventario').update(pNube.id, pNube);
@@ -12814,8 +12810,8 @@ function aprobarYAjustarInventario() {
                                     if (!pNube.stock) pNube.stock = {};
                                     if (!pNube.inv_sucursales) pNube.inv_sucursales = {};
                                     
-                                    if (pNube.stock[sucursalActual] !== undefined) pNube.stock[sucursalActual] = (parseFloat(pNube.stock[sucursalActual]) || 0) + ajusteMatematico;
-                                    else if (pNube.inv_sucursales[sucursalActual] !== undefined) pNube.inv_sucursales[sucursalActual] = (parseFloat(pNube.inv_sucursales[sucursalActual]) || 0) + ajusteMatematico;
+                                    if (pNube.stock[sucObjetivo] !== undefined) pNube.stock[sucObjetivo] = (parseFloat(pNube.stock[sucObjetivo]) || 0) + ajusteMatematico;
+                                    else if (pNube.inv_sucursales[sucObjetivo] !== undefined) pNube.inv_sucursales[sucObjetivo] = (parseFloat(pNube.inv_sucursales[sucObjetivo]) || 0) + ajusteMatematico;
                                     else if (pNube.can !== undefined) pNube.can += ajusteMatematico;
                                     
                                     pNube.updatedAt = Date.now();
@@ -12847,7 +12843,7 @@ function aprobarYAjustarInventario() {
         let registroHistorico = {
             id_sesion: sesionEnRevisionActiva.id || Date.now(),
             fecha_aplicacion: new Date().toLocaleString(),
-            sucursal: sucursalActual,
+            sucursal: sucObjetivo,
             usuario_aprobador: "Admin",
             articulos_modificados: itemsAplicados
         };
@@ -12857,16 +12853,21 @@ function aprobarYAjustarInventario() {
         }
 
         let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
-        let idxSesion = pendientes.findIndex(b => b.id === sesionEnRevisionActiva.id);
+        let idxSesion = pendientes.findIndex(b => String(b.id) === String(sesionEnRevisionActiva.id));
         
         if (idxSesion !== -1) {
             if (conteoRestante.length === 0) {
-                pendientes[idxSesion].estado = 'Aplicado';
-                pendientes[idxSesion].conteo = [];
+                const sesionCerrada = { ...pendientes[idxSesion] };
+                pendientes.splice(idxSesion, 1);
                 document.getElementById('panel_detalle_auditoria').style.display = 'none';
+                await _sincronizarSesionCiegaNube(sesionCerrada, true);
             } else {
                 pendientes[idxSesion].conteo = conteoRestante;
+                pendientes[idxSesion].updatedAt = Date.now();
+                pendientes[idxSesion]._pendienteSync = true;
                 sesionEnRevisionActiva.conteo = conteoRestante;
+                const ok = await _sincronizarSesionCiegaNube(pendientes[idxSesion], false);
+                if (ok) pendientes[idxSesion]._pendienteSync = false;
             }
             try { localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes)); } catch(e){}
         }
@@ -12889,30 +12890,31 @@ let conteoActualCiego = [];
 let html5QrcodeScannerCiego = null;
 let modoCamaraCiegoActivo = false; // 🧠 Variable memoria: Recuerda si el cajero está usando la cámara
 
-function abrirModalInventarioCiego() {
+async function abrirModalInventarioCiego() {
     document.getElementById('modalInventarioCiego').style.display = 'flex';
     
     conteoActualCiego = [];
     idRevisionActivaCajero = null;
     modoCamaraCiegoActivo = false;
 
-    let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
     let cajeroSesionActual = usuarioActual ? usuarioActual.trim() : 'Desconocido'; 
-
-    // Buscamos si hay una tarea asignada con tu nombre
-    let revisionPendiente = pendientes.find(b => b.cajeroAsignado === cajeroSesionActual && b.estado === 'Asignado');
     let tituloModal = document.getElementById('modalInventarioCiegoTitulo');
+    if (tituloModal) tituloModal.innerText = `📦 Escaneo con Celular / Pistola`;
+
+    // 1. Revisamos caché local y sincronizamos con nube por si el Admin asignó tarea desde otro dispositivo
+    let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
+    if (typeof _descargarYFusionarSesionesCiegas === 'function') {
+        const fusionadas = await _descargarYFusionarSesionesCiegas();
+        if (fusionadas) pendientes = fusionadas;
+    }
+
+    let revisionPendiente = pendientes.find(b => b.cajeroAsignado === cajeroSesionActual && b.estado === 'Asignado');
 
     if (revisionPendiente) {
         idRevisionActivaCajero = revisionPendiente.id;
         if (tituloModal) tituloModal.innerText = `📋 Segunda Revisión - Control Asignado`;
-        
-        // Filtramos y cargamos únicamente los productos que el Admin mandó a auditar
         conteoActualCiego = revisionPendiente.conteo.filter(item => item.requiere_reconteo === true);
-        
         alert("🚨 ¡ATENCIÓN! El Administrador te asignó recontar en específico los productos que aparecen en la lista.");
-    } else {
-        if (tituloModal) tituloModal.innerText = `📦 Escaneo con Celular / Pistola`;
     }
     
     actualizarTablaCiego();
@@ -13048,11 +13050,11 @@ function eliminarItemCiego(index) {
     actualizarTablaCiego();
 }
 
-function enviarInventarioCiego() {
+async function enviarInventarioCiego() {
     if (conteoActualCiego.length === 0) return alert("⚠️ No has escaneado ningún producto.");
     let pendientes = JSON.parse(localStorage.getItem('pos_sesiones_inventario') || "[]");
 
-    // 📸 LA MAGIA: Tomamos una "foto" del stock del sistema en este instante exacto
+    // 📸 Foto del stock del sistema en este instante exacto
     conteoActualCiego.forEach(item => {
         if (item.stock_congelado === undefined) {
             let prod = inv[item.cod];
@@ -13061,9 +13063,8 @@ function enviarInventarioCiego() {
     });
 
     if (idRevisionActivaCajero) {
-        let index = pendientes.findIndex(b => b.id === idRevisionActivaCajero);
+        let index = pendientes.findIndex(b => String(b.id) === String(idRevisionActivaCajero));
         if (index !== -1) {
-            // FUSIÓN DE DATOS
             conteoActualCiego.forEach(itemAuditado => {
                 let itemOriginal = pendientes[index].conteo.find(x => x.cod === itemAuditado.cod);
                 if (itemOriginal) {
@@ -13073,28 +13074,44 @@ function enviarInventarioCiego() {
             });
 
             pendientes[index].estado = '2da Revisión Lista';
+            pendientes[index].updatedAt = Date.now();
+            pendientes[index]._pendienteSync = true;
             localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes));
+
+            const ok = await _sincronizarSesionCiegaNube(pendientes[index], false);
+            if (ok) {
+                pendientes[index]._pendienteSync = false;
+                localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes));
+            }
             alert("✅ ¡Segunda revisión enviada con éxito!");
         }
     } else {
         let cajeroActivo = usuarioActual ? usuarioActual.trim() : 'Desconocido';
         let nuevoBorrador = {
             id: Date.now(),
+            sucursal: sucursalActual || '',
             cajeroOrigen: cajeroActivo,
             cajeroAsignado: null,
             fecha: new Date().toLocaleDateString(),
             hora: new Date().toLocaleTimeString(),
             estado: 'Pendiente',
+            updatedAt: Date.now(),
+            _pendienteSync: true,
             conteo: conteoActualCiego
         };
         pendientes.push(nuevoBorrador);
         localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes));
-        alert("✅ ¡Conteo enviado a Auditoría con éxito!");
+
+        const ok = await _sincronizarSesionCiegaNube(nuevoBorrador, false);
+        if (ok) {
+            nuevoBorrador._pendienteSync = false;
+            localStorage.setItem('pos_sesiones_inventario', JSON.stringify(pendientes));
+        }
+        alert(ok ? "✅ ¡Conteo enviado a Auditoría y sincronizado en la nube!" : "✅ ¡Conteo guardado localmente! Se subirá a la nube en cuanto vuelva el internet.");
     }
 
     cerrarModalInventarioCiego();
 }
-
 function cerrarModalInventarioCiego() {
     modoCamaraCiegoActiva = false;
     apagarCamaraCiego();
@@ -14677,51 +14694,37 @@ setTimeout(() => {
     if (typeof actualizarTickerPromos === 'function') actualizarTickerPromos();
 }, 2000);
 // 📱 PARCHE PARA CELULARES: Detectar cuando la pantalla se vuelve a encender o se regresa al navegador
-document.addEventListener("visibilitychange", function() {
-    if (document.visibilityState === 'visible') {
-        console.log("📱 El navegador despertó. Forzando actualización de radar...");
-        
-        // Ejecutamos el radar para que descargue lo que pasó mientras el celular dormía
-        if (typeof iniciarRadarVentasVeloz === 'function') {
-            iniciarRadarVentasVeloz();
-        }
-        // Si tienes una función para recargar el inventario, también ponla aquí, por ejemplo:
-        // if (typeof descargarInventarioNube === 'function') descargarInventarioNube();
-    }
-});
-// 📱 ESCUDO ANTI-AMNESIA PARA CELULARES Y TABLETS
-document.addEventListener("visibilitychange", function() {
-    if (document.visibilityState === 'visible') {
-        console.log("📱 El dispositivo despertó. Refrescando inventario para evitar desfases...");
-        
-        // 1. Refrescar el Radar de Ventas
-        if (typeof iniciarRadarVentasVeloz === 'function') {
-            iniciarRadarVentasVeloz();
-        }
-        
-        // 2. Refrescar la memoria de los productos
-        // AQUÍ DEBEMOS PONER TU FUNCIÓN DE CARGA DE INVENTARIO
-    }
-});// 📱 PARCHE ANTI-AMNESIA PARA CELULARES
+// 📱 ESCUDO ÚNICO AL VOLVER A LA PESTAÑA / DESPERTAR DISPOSITIVO
 let tiempoUltimaVezActivo = Date.now();
 
 document.addEventListener("visibilitychange", function() {
-    if (document.visibilityState === 'visible') {
-        let tiempoDormido = Date.now() - tiempoUltimaVezActivo;
-        
-        // Si el celular estuvo dormido más de 5 minutos (300,000 milisegundos), forzamos reinicio limpio
-        if (tiempoDormido > 300000) {
-            console.log("📱 Despertando de un sueño profundo. Recargando sistema...");
-            window.location.reload(true);
-        } else {
-            // Si solo fue un parpadeo, solo actualizamos el radar de ventas
-            if (typeof iniciarRadarVentasVeloz === 'function') iniciarRadarVentasVeloz();
-        }
-    } else {
-        // Cuando la pantalla se apaga, guardamos la hora exacta
+    if (document.visibilityState === 'hidden') {
         tiempoUltimaVezActivo = Date.now();
+        return;
+    }
+
+    if (document.visibilityState === 'visible') {
+        const tiempoDormido = Date.now() - tiempoUltimaVezActivo;
+        tiempoUltimaVezActivo = Date.now();
+
+        const carritoVacio = (typeof carV === 'undefined' || !Array.isArray(carV) || carV.length === 0);
+        if (tiempoDormido > 300000 && navigator.onLine && carritoVacio && !window.ventaEnProceso) {
+            console.log("📱 Despertando tras inactividad larga. Recargando sistema...");
+            window.location.reload();
+            return;
+        }
+
+        console.log("📱 Dispositivo activo. Actualizando radar y sincronizando pendientes...");
+        if (typeof iniciarRadarVentasVeloz === 'function') {
+            iniciarRadarVentasVeloz();
+        }
+        if (navigator.onLine && typeof sincronizadorFantasma === 'function') {
+            sincronizadorFantasma();
+        }
     }
 });
+
+
 function aplicarDescuentoMasivo() {
     let porcentaje = document.getElementById('desc_masivo').value;
     
@@ -14756,119 +14759,176 @@ document.getElementById('desc_masivo_dinero').value = ""; // Agrega esta línea 
 window.sincronizadorFantasma = async function() {
     if (window.sincronizandoEnProceso) return;
     if (!navigator.onLine || typeof pb === 'undefined') return;
-    if (!window.dbLocal || !dbLocal.ventas) return;
+    if (!window.dbLocal) return;
+
+    const negocioId = (pb?.authStore?.model?.negocio_id)
+        || localStorage.getItem('pos_negocio_id_saas')
+        || localStorage.getItem('pos_negocio_id');
+    if (!negocioId) return;
 
     window.sincronizandoEnProceso = true;
     const esperar = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
     try {
         // ==========================================
-        // 👻 FASE 1: RESCATE DE VENTAS REZAGADAS
-        // ==========================================
-        let pendientesVentas = await dbLocal.ventas.filter(v => v.sync_pendiente === true).toArray();
-        let huboFalloRed = false;
-
-        if (pendientesVentas.length > 0) {
-            let loteVentas = pendientesVentas.slice(0, 15);
-            console.log(`👻 Sincronizador Fantasma (Ventas): ${pendientesVentas.length} pendiente(s). Subiendo lote de ${loteVentas.length}...`);
-
-            for (let venta of loteVentas) {
-                try {
-                    let idLimpio = String(venta.id);
-                    let ventaNube = { doc_id: idLimpio, data: venta };
-
-                    if (idLimpio.length === 15 && !idLimpio.includes('_')) {
-                        ventaNube.id = idLimpio;
-                        try {
-                            await pb.collection("ventas").update(idLimpio, ventaNube, { requestKey: null });
-                        } catch (e) {
-                            await pb.collection("ventas").create(ventaNube, { requestKey: null });
-                        }
-                    } else {
-                        await pb.collection("ventas").create(ventaNube, { requestKey: null });
-                    }
-
-                    venta.sync_pendiente = false;
-                    await dbLocal.ventas.put(venta);
-                    console.log(`☁️ Venta #${idLimpio} sincronizada exitosamente.`);
-                    await esperar(350);
-
-                } catch (err) {
-                    if (err.status === 400 || (err.data && err.data.doc_id)) {
-                        venta.sync_pendiente = false;
-                        await dbLocal.ventas.put(venta);
-                    } else {
-                        console.warn(`⏳ Falla al subir venta #${venta.id}. Reintentando luego.`);
-                        huboFalloRed = true;
-                        break; 
-                    }
-                }
-            }
-        }
-
-        // Si la red falló, abortamos ambas fases para no atascar el navegador
-        if (huboFalloRed) {
-            await esperar(15000);
-            return; 
-        }
-
-        // ==========================================
-        // 👻 FASE 2: RESCATE DEL KÁRDEX HUÉRFANO
+        // 👻 FASE 1 (PRIORITARIA): KÁRDEX OFFLINE
         // ==========================================
         if (window.dbLocal.kardex) {
-            // Solo procesamos los del último día para no ahogar la RAM
-            let limiteAyer = Date.now() - (24 * 60 * 60 * 1000); 
-            
-            // Usamos filtro manual ya que el Kárdex no siempre tiene el campo 'sync_pendiente'
+            let limiteAyer = Date.now() - (24 * 60 * 60 * 1000);
             let todosKardex = await dbLocal.kardex.toArray();
             let pendientesKardex = todosKardex.filter(k => {
-                let ms = typeof k.id === 'number' ? k.id : parseInt(String(k.doc_id || k.id).substring(0,13));
+                if (k.sync_pendiente === true) return true;
+                let ms = typeof k.id === 'number' ? k.id : parseInt(String(k.doc_id || k.id).substring(0, 13), 10);
                 return ms && ms > limiteAyer && k.sync_pendiente !== false;
             });
 
             if (pendientesKardex.length > 0) {
-                let loteKardex = pendientesKardex.slice(0, 15);
                 let rescatadosKardex = 0;
-
-                for (let k of loteKardex) {
-                    let idKardex = String(k.doc_id || k.id);
+                for (let k of pendientesKardex.slice(0, 20)) {
+                    let idKardex = String(k.doc_id || k.id).trim();
+                    let idKEsc = idKardex.replace(/"/g, '\\"');
                     try {
-                        let existe = await pb.collection('kardex').getList(1, 1, { 
-                            filter: `doc_id="${idKardex}"`, 
-                            requestKey: null 
+                        let existe = await pb.collection('kardex').getList(1, 1, {
+                            filter: `negocio_id = "${negocioId}" && doc_id = "${idKEsc}"`,
+                            requestKey: null
                         });
-                        
-                        if (existe.items.length === 0) {
-                            await pb.collection('kardex').create({ doc_id: idKardex, data: k }, { requestKey: null });
+
+                        if (!existe.items || existe.items.length === 0) {
+                            let { sync_pendiente, _ts, _txt, _suc, ...kLimpio } = k;
+                            await pb.collection('kardex').create({
+                                negocio_id: negocioId,
+                                doc_id: idKardex,
+                                stock_antes: Number(k.stock_antes) || 0,
+                                stock_despues: Number(k.stock_despues) || 0,
+                                data: kLimpio
+                            }, { requestKey: null });
                             rescatadosKardex++;
                         }
-                        
-                        // Lo marcamos como completado en local para no volver a preguntarle a la nube
+
                         k.sync_pendiente = false;
                         await dbLocal.kardex.put(k);
-                        await esperar(200);
-
-                    } catch(err) {
-                        if (err.status === 400 || (err.data && err.data.doc_id)) {
+                        await esperar(120);
+                    } catch (err) {
+                        if (err?.data?.doc_id?.code === 'validation_not_unique') {
                             k.sync_pendiente = false;
                             await dbLocal.kardex.put(k);
                         } else {
-                            break; // Falla de red, salir del bucle
+                            break;
                         }
                     }
                 }
-
                 if (rescatadosKardex > 0) {
-                    console.log(`👻 Sincronizador Fantasma (Kárdex): ${rescatadosKardex} movimientos de stock huérfanos rescatados y subidos a la nube.`);
+                    console.log(`👻 Sincronizador Fantasma (Kárdex): ${rescatadosKardex} movimiento(s) subidos.`);
                 }
             }
         }
 
-        // Tiempos de espera de gracia si todavía quedan pendientes
-        if ((pendientesVentas.length > 15 || (window.dbLocal.kardex && pendientesVentas.length === 0))) {
-             await esperar(7000);
+        // ==========================================
+        // 👻 FASE 2: STOCK / INVENTARIO MODIFICADO OFFLINE
+        // ==========================================
+        if (window.dbLocal.productos) {
+            let limiteInv = Date.now() - (24 * 60 * 60 * 1000);
+            let prodsPendientes = await dbLocal.productos
+                .filter(p => p.sync_pendiente === true && (Number(p.updatedAt) || 0) > limiteInv)
+                .toArray();
+
+            for (let prod of prodsPendientes.slice(0, 15)) {
+                try {
+                    let codStr = String(prod.cod || prod.id).trim();
+                    let { pb_id, sync_pendiente, ...resto } = prod;
+                    let dataLimpia = typeof limpiarProductoParaNube === 'function'
+                        ? limpiarProductoParaNube(resto)
+                        : resto;
+                    let payload = { negocio_id: negocioId, doc_id: codStr, data: dataLimpia };
+
+                    if (pb_id && pb_id.length === 15) {
+                        await pb.collection('inventario').update(pb_id, payload, { requestKey: null });
+                    } else {
+                        let codEsc = codStr.replace(/"/g, '\\"');
+                        let ex = await pb.collection('inventario').getList(1, 1, {
+                            filter: `negocio_id = "${negocioId}" && doc_id = "${codEsc}"`,
+                            requestKey: null
+                        });
+                        if (ex.items?.length > 0) {
+                            await pb.collection('inventario').update(ex.items[0].id, payload, { requestKey: null });
+                            prod.pb_id = ex.items[0].id;
+                        } else {
+                            let creado = await pb.collection('inventario').create(payload, { requestKey: null });
+                            prod.pb_id = creado.id;
+                        }
+                    }
+
+                    prod.sync_pendiente = false;
+                    if (window.inv && window.inv[codStr]) {
+                        window.inv[codStr].sync_pendiente = false;
+                        window.inv[codStr].pb_id = prod.pb_id;
+                    }
+                    await dbLocal.productos.put(prod);
+                    await esperar(120);
+                } catch (_) {
+                    break;
+                }
+            }
         }
 
+        // ==========================================
+        // 👻 FASE 3: VENTAS Y DEVOLUCIONES (MÁS RECIENTES PRIMERO)
+        // ==========================================
+        if (window.dbLocal.ventas) {
+            let pendientesVentas = await dbLocal.ventas.filter(v => v.sync_pendiente === true).toArray();
+            pendientesVentas.sort((a, b) => {
+                const tsA = Number(a.updatedAt) || parseInt(String(a.id).split('_')[0], 10) || 0;
+                const tsB = Number(b.updatedAt) || parseInt(String(b.id).split('_')[0], 10) || 0;
+                return tsB - tsA;
+            });
+
+            if (pendientesVentas.length > 0) {
+                for (let venta of pendientesVentas.slice(0, 15)) {
+                    try {
+                        let idLimpio = String(venta.doc_id || venta.id).trim();
+                        let { sync_pendiente, pb_record_id, ...ventaLimpia } = venta;
+                        let ventaNube = { negocio_id: negocioId, doc_id: idLimpio, data: ventaLimpia };
+
+                        let registrosPB = [];
+                        if (pb_record_id && pb_record_id.length === 15) {
+                            registrosPB = [{ id: pb_record_id, doc_id: idLimpio }];
+                        } else {
+                            let idEsc = idLimpio.replace(/"/g, '\\"');
+                            registrosPB = await pb.collection("ventas").getFullList({
+                                filter: `negocio_id = "${negocioId}" && doc_id = "${idEsc}"`,
+                                requestKey: null
+                            });
+                        }
+
+                        if (registrosPB.length > 0) {
+                            await Promise.all(registrosPB.map(reg =>
+                                pb.collection("ventas").update(reg.id, {
+                                    negocio_id: negocioId,
+                                    doc_id: reg.doc_id || idLimpio,
+                                    data: ventaLimpia
+                                }, { requestKey: null })
+                            ));
+                            venta.pb_record_id = registrosPB[0].id;
+                        } else {
+                            let creada = await pb.collection("ventas").create(ventaNube, { requestKey: null });
+                            venta.pb_record_id = creada.id;
+                        }
+
+                        venta.sync_pendiente = false;
+                        await dbLocal.ventas.put(venta);
+                        console.log(`☁️ Venta/Devolución #${idLimpio} sincronizada exitosamente.`);
+                        await esperar(200);
+                    } catch (err) {
+                        if (err?.data?.doc_id?.code === 'validation_not_unique') {
+                            venta.sync_pendiente = false;
+                            await dbLocal.ventas.put(venta);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     } catch (e) {
         console.error("❌ Error en el Sincronizador Híbrido Fantasma:", e);
     } finally {
@@ -15614,10 +15674,24 @@ window.sincronizarCambiosRecientes = async function() {
 
         let actualizados = [];
         res.forEach(r => {
-            let d = (r.data && typeof r.data === 'object') ? r.data : r;
+            let d = (r.data && typeof r.data === 'object') ? { ...r.data } : { ...r };
             let codOriginal = d.id || r.doc_id || r.id;
             
             d.id = String(codOriginal).trim();
+            if (!d.id || d.id === 'undefined' || d.id === 'null') return;
+
+            const actualRAM = window.inv ? window.inv[d.id] : null;
+            if (actualRAM) {
+                // 🛡️ 1. Si este producto tiene un cambio de stock offline pendiente de subir, no lo pisamos
+                if (actualRAM.sync_pendiente === true) return;
+
+                // 🛡️ 2. Si la RAM tiene una actualización más reciente que la descarga Delta, no retrocedemos
+                const tsRAM = Number(actualRAM.updatedAt) || 0;
+                const tsNube = Number(d.updatedAt) || 0;
+                if (tsRAM > tsNube && tsNube > 0) return;
+                if (tsRAM > 0 && tsNube === 0 && r.updated && tsRAM > new Date(r.updated).getTime()) return;
+            }
+
             d.pb_id = r.id; // Protegemos ID de PocketBase
             d.cod = d.cod || d.id; // Protección de buscador
 
@@ -17640,6 +17714,898 @@ window.cerrarRegistro = function(e) {
         iniciarBotonPWA();
     }
 })();
+
+
+
+window.addEventListener('online', () => {
+    setTimeout(() => {
+        if (typeof window.sincronizarProductosPendientes === 'function') {
+            window.sincronizarProductosPendientes();
+        }
+    }, 2000);
+});
+
+// ============================================================================
+// 🛡️ CIERRE OFFLINE-FIRST: SINCRONIZADORES DE COMPRAS/STOCK Y BLINDAJE VISOR
+// ============================================================================
+
+window.sincronizarComprasPendientes = async function() {
+    if (window._sincronizandoComprasPend) return;
+    if (!navigator.onLine || typeof pb === 'undefined') return;
+
+    const negocioId = (pb.authStore?.isValid && pb.authStore.model?.negocio_id)
+        ? pb.authStore.model.negocio_id
+        : localStorage.getItem('pos_negocio_id_saas');
+    if (!negocioId) return;
+
+    window._sincronizandoComprasPend = true;
+    try {
+        let listaCompras = [];
+        try { listaCompras = JSON.parse(localStorage.getItem("pos_compras_local") || "[]"); } catch (_) {}
+        const pendientes = listaCompras.filter(c => c && c.sync_pendiente === true);
+        if (pendientes.length === 0) return;
+
+        for (const comp of pendientes) {
+            try {
+                const docIdComp = String(comp.doc_id || comp.id || '').trim();
+                if (!docIdComp) continue;
+                const docEsc = docIdComp.replace(/"/g, '\\"');
+
+                const ex = await pb.collection("compras").getList(1, 1, {
+                    filter: `negocio_id="${negocioId}" && doc_id="${docEsc}"`,
+                    requestKey: null
+                }).catch(() => ({ items: [] }));
+
+                if (!ex.items || ex.items.length === 0) {
+                    const { sync_pendiente, ...limpia } = comp;
+                    await pb.collection("compras").create({
+                        negocio_id: negocioId,
+                        doc_id: docIdComp,
+                        data: limpia
+                    }, { requestKey: null });
+                }
+                comp.sync_pendiente = false;
+                console.log(`☁️ Compra offline #${docIdComp} sincronizada con éxito.`);
+            } catch (e) {
+                console.warn("⚠️ Reintentando compra pendiente más tarde:", comp.id);
+            }
+        }
+
+        try { localStorage.setItem("pos_compras_local", JSON.stringify(listaCompras)); } catch (_) {}
+        if (typeof window.sincronizadorFantasma === 'function') await window.sincronizadorFantasma();
+        if (typeof window.recalcularKardexCalculadoLocal === 'function') await window.recalcularKardexCalculadoLocal();
+    } finally {
+        window._sincronizandoComprasPend = false;
+    }
+};
+
+window.sincronizarProductosPendientes = async function() {
+    if (window._sincronizandoProdsPend) return;
+    if (!navigator.onLine || typeof pb === 'undefined' || !window.dbLocal?.productos) return;
+
+    const negocioId = (pb.authStore?.isValid && pb.authStore.model?.negocio_id)
+        ? pb.authStore.model.negocio_id
+        : localStorage.getItem('pos_negocio_id_saas');
+    if (!negocioId) return;
+
+    window._sincronizandoProdsPend = true;
+    try {
+        if (typeof window.recalcularKardexCalculadoLocal === 'function') {
+            await window.recalcularKardexCalculadoLocal();
+        }
+
+        const todos = await dbLocal.productos.toArray().catch(() => []);
+        const pendientes = todos.filter(p => p && p.stock_pendiente === true);
+        if (pendientes.length === 0) return;
+
+        for (const prod of pendientes) {
+            try {
+                const cod = String(prod.id || prod.cod || '').trim();
+                if (!cod) continue;
+
+                const codEsc = cod.replace(/"/g, '\\"');
+                const pNube = await pb.collection('inventario').getFirstListItem(
+                    `negocio_id="${negocioId}" && doc_id="${codEsc}"`,
+                    { requestKey: null }
+                ).catch(() => null);
+
+                const { pb_id, sync_pendiente, stock_pendiente, ...resto } = prod;
+                resto.updatedAt = Date.now();
+                const dataLimpia = typeof limpiarProductoParaNube === 'function'
+                    ? limpiarProductoParaNube(resto)
+                    : resto;
+
+                if (pNube) {
+                    await pb.collection('inventario').update(pNube.id, {
+                        negocio_id: negocioId,
+                        doc_id: cod,
+                        data: dataLimpia
+                    }, { requestKey: null });
+                    prod.pb_id = pNube.id;
+                } else {
+                    const creado = await pb.collection('inventario').create({
+                        negocio_id: negocioId,
+                        doc_id: cod,
+                        data: dataLimpia
+                    }, { requestKey: null });
+                    prod.pb_id = creado.id;
+                }
+
+                prod.sync_pendiente = false;
+                prod.stock_pendiente = false;
+                if (window.inv && window.inv[cod]) {
+                    window.inv[cod].sync_pendiente = false;
+                    window.inv[cod].stock_pendiente = false;
+                    window.inv[cod].pb_id = prod.pb_id;
+                }
+                await dbLocal.productos.put(prod).catch(() => {});
+                console.log(`☁️ Stock offline de producto #${cod} sincronizado con PocketBase.`);
+            } catch (e) {
+                console.warn("⚠️ Reintentando producto pendiente más tarde:", prod.id, e);
+            }
+        }
+
+        try { localStorage.setItem("pos_precision_v6", JSON.stringify(window.inv || {})); } catch (_) {}
+        if (typeof renderI === 'function') renderI();
+    } finally {
+        window._sincronizandoProdsPend = false;
+    }
+};
+
+window.devolverArticuloVisor = async function(indexDetalle, idVentaForzado) {
+    if (window._devolviendoArticuloActivo) return;
+    window._devolviendoArticuloActivo = true;
+
+    const modal = document.getElementById('modalVisor');
+    if (modal) modal.style.opacity = '0.5';
+
+    try {
+        const vEstatica = (typeof visorIndices !== 'undefined' && typeof currentVisorPos !== 'undefined')
+            ? visorIndices[currentVisorPos]
+            : null;
+        if (!vEstatica) throw new Error("No hay ticket en el visor.");
+
+        const vActual = JSON.parse(JSON.stringify(vEstatica));
+        if (vActual.anulada) {
+            alert("⚠️ Esta venta ya está completamente anulada.");
+            return;
+        }
+
+        const detallesArray = vActual.detalles || vActual.items || [];
+        const d = detallesArray[indexDetalle];
+        if (!d) return;
+
+        const canDisponible = parseFloat(d.can || 0);
+        if (canDisponible <= 0) {
+            alert("⚠️ Este artículo ya fue devuelto en su totalidad.");
+            return;
+        }
+
+        const c = parseFloat(prompt(`Devolver "${d.nom}" (Max: ${canDisponible}):`, String(canDisponible)));
+        if (isNaN(c) || c <= 0) return;
+        if (c > canDisponible) {
+            alert(`⚠️ No puedes devolver más de ${canDisponible}.`);
+            return;
+        }
+
+        const precioUnitario = d.subtotal && canDisponible > 0 ? (d.subtotal / canDisponible) : (parseFloat(d.pv) || 0);
+        const m = parseFloat((c * precioUnitario).toFixed(2));
+        if (!confirm(`¿Confirmas la devolución de ${c} ud(s) por $${m.toFixed(2)}?`)) return;
+
+        const ahoraMs = Date.now();
+        const esOffline = !navigator.onLine;
+        const negocioId = pb?.authStore?.model?.negocio_id || localStorage.getItem('pos_negocio_id_saas') || '';
+        const cajeroActivo = (typeof usuarioActual !== 'undefined' && usuarioActual)
+            ? usuarioActual
+            : (document.getElementById('login_user')?.value || 'Admin');
+
+        d.can = parseFloat((canDisponible - c).toFixed(3));
+        d.subtotal = parseFloat((Math.max(0, (d.subtotal || 0) - m)).toFixed(2));
+        vActual.total = parseFloat((Math.max(0, (vActual.total || 0) - m)).toFixed(2));
+        vActual.updatedAt = ahoraMs;
+
+        const quedaMercancia = detallesArray.some(item => parseFloat(item.can || 0) > 0);
+        if (!quedaMercancia || vActual.total <= 0) {
+            vActual.anulada = true;
+            vActual.total = 0;
+        }
+        vActual.detalles = detallesArray;
+        if (Array.isArray(vActual.items)) vActual.items = detallesArray;
+
+        const docVentaReal = String(vActual.doc_id || vActual.id || idVentaForzado || '').trim();
+        const folioCorto = String(vActual.folio || docVentaReal.split('_').pop() || docVentaReal).trim();
+
+        const sucursalVenta = String(vActual.sucursal || (typeof sucursalActual !== 'undefined' ? sucursalActual : 'Matriz')).replace(/📍/g, '').trim();
+        const pOriginal = (typeof inv !== 'undefined' && inv[d.cod]) ? inv[d.cod] : {};
+        const codMaestro = String(d.cod_maestro || (pOriginal.grupo && inv[pOriginal.grupo] ? pOriginal.grupo : d.cod)).trim();
+        const pMaestro = (typeof inv !== 'undefined' && inv[codMaestro]) ? inv[codMaestro] : pOriginal;
+
+        const stockAntesReal = (typeof obtenerStockRealSucursal === 'function')
+            ? obtenerStockRealSucursal(pMaestro, sucursalVenta)
+            : (parseFloat(pMaestro.stock?.[sucursalVenta] ?? 0) || 0);
+        const stockDespuesReal = parseFloat((stockAntesReal + c).toFixed(3));
+
+        if (typeof inv !== 'undefined' && inv[codMaestro]) {
+            if (!inv[codMaestro].stock || typeof inv[codMaestro].stock !== 'object') inv[codMaestro].stock = {};
+            inv[codMaestro].stock[sucursalVenta] = stockDespuesReal;
+            inv[codMaestro].updatedAt = ahoraMs;
+            inv[codMaestro].sync_pendiente = true;
+
+            if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(inv[codMaestro]).catch(() => {});
+            try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (_) {}
+
+            if (typeof pb !== 'undefined' && negocioId && navigator.onLine) {
+                try {
+                    const { pb_id, sync_pendiente, stock_pendiente, ...restoProd } = inv[codMaestro];
+                    const dataProdLimpia = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(restoProd) : restoProd;
+                    const payloadProd = { negocio_id: negocioId, doc_id: codMaestro, data: dataProdLimpia };
+
+                    if (pb_id && pb_id.length === 15) {
+                        await pb.collection('inventario').update(pb_id, payloadProd, { requestKey: null });
+                    } else {
+                        const codEsc = codMaestro.replace(/"/g, '\\"');
+                        const ex = await pb.collection('inventario').getList(1, 1, {
+                            filter: `negocio_id = "${negocioId}" && doc_id = "${codEsc}"`,
+                            requestKey: null
+                        });
+                        if (ex.items?.length > 0) {
+                            await pb.collection('inventario').update(ex.items[0].id, payloadProd, { requestKey: null });
+                            inv[codMaestro].pb_id = ex.items[0].id;
+                        } else {
+                            const creado = await pb.collection('inventario').create(payloadProd, { requestKey: null });
+                            inv[codMaestro].pb_id = creado.id;
+                        }
+                    }
+                    inv[codMaestro].sync_pendiente = false;
+                    if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(inv[codMaestro]).catch(() => {});
+                } catch (e) {
+                    console.warn("⚠️ Stock devuelto guardado offline, pendiente de subir:", e);
+                }
+            }
+        }
+
+        const idKardexDev = `${ahoraMs}_${Math.floor(Math.random() * 1000)}`;
+        let movKardex = {
+            id: idKardexDev,
+            doc_id: idKardexDev,
+            timestamp_ms: ahoraMs,
+            fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0],
+            hora: new Date().toLocaleTimeString(),
+            codigo: codMaestro,
+            nombre: d.nom || 'Producto',
+            tipo: 'ANULACIÓN',
+            cantidad: c,
+            stock_antes: stockAntesReal,
+            stock_despues: stockDespuesReal,
+            precio: precioUnitario,
+            costo: parseFloat(pMaestro.cos || pMaestro.costo || 0),
+            sucursal: sucursalVenta,
+            cajero: cajeroActivo,
+            id_venta: docVentaReal || folioCorto,
+            calculado_local: esOffline,
+            origen_calculado_local: esOffline,
+            sync_pendiente: true
+        };
+
+        if (typeof window.preprocesarMovimientoKardex === 'function') {
+            movKardex = window.preprocesarMovimientoKardex(movKardex) || movKardex;
+        }
+        if (Array.isArray(window.historialKardex)) window.historialKardex.unshift(movKardex);
+        if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(movKardex).catch(() => {});
+        window.kardexIndexado = null;
+
+        if (typeof pb !== 'undefined' && negocioId && navigator.onLine) {
+            try {
+                const { sync_pendiente, _ts, _txt, _suc, ...movLimpio } = movKardex;
+                await pb.collection('kardex').create({
+                    negocio_id: negocioId,
+                    doc_id: idKardexDev,
+                    stock_antes: stockAntesReal,
+                    stock_despues: stockDespuesReal,
+                    data: movLimpio
+                }, { requestKey: null });
+                movKardex.sync_pendiente = false;
+                if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(movKardex).catch(() => {});
+            } catch (e) {
+                console.warn("⚠️ Kardex guardado offline, pendiente de subir:", e);
+            }
+        }
+
+        if (typeof window.filtrarKardex === 'function') window.filtrarKardex();
+
+        const idCliente = String(vActual.cliente_tel || vActual.cliente || vActual.cli || vActual.nom_cliente || vActual.nom || "").trim();
+        let esCredito = false;
+        if (Array.isArray(vActual.pagos) && vActual.pagos.length > 0) {
+            esCredito = vActual.pagos.some(p => String(p.metodo || "").toLowerCase().includes("crédito") || String(p.metodo || "").toLowerCase().includes("credito"));
+        } else {
+            esCredito = String(vActual.metodo || "").toLowerCase().includes("crédito") || String(vActual.metodo || "").toLowerCase().includes("credito");
+        }
+
+        if (esCredito && idCliente && typeof clientes !== "undefined") {
+            const claveCliente = clientes[idCliente]
+                ? idCliente
+                : Object.keys(clientes).find(k => k === idCliente || String(clientes[k].nom).trim() === idCliente || String(clientes[k].tel).trim() === idCliente);
+
+            if (claveCliente && clientes[claveCliente]) {
+                const cli = clientes[claveCliente];
+                const nuevoHistorial = {
+                    id_venta: docVentaReal || folioCorto,
+                    fecha: typeof getFechaLocal === "function" ? getFechaLocal() : new Date().toISOString().split("T")[0],
+                    hora: new Date().toLocaleTimeString(),
+                    tipo: "Abono (Devolución Parcial)",
+                    monto: m,
+                    detalle: `Devolución: ${c}x ${d.nom} (Ticket #${folioCorto})`
+                };
+
+                if (typeof pb !== "undefined" && negocioId && navigator.onLine) {
+                    try {
+                        const clNube = await pb.collection("clientes").getFirstListItem(
+                            `negocio_id = "${negocioId}" && doc_id = "${claveCliente}"`,
+                            { requestKey: null }
+                        );
+                        const saldoRealNube = parseFloat(clNube.data.saldo) || 0;
+                        clNube.data.saldo = parseFloat(Math.max(0, saldoRealNube - m).toFixed(2));
+                        if (!Array.isArray(clNube.data.historial)) clNube.data.historial = [];
+                        clNube.data.historial.push(nuevoHistorial);
+                        await pb.collection("clientes").update(clNube.id, { data: clNube.data }, { requestKey: null });
+                        cli.saldo = clNube.data.saldo;
+                        cli.historial = clNube.data.historial;
+                        try { localStorage.setItem("pos_clientes_v7", JSON.stringify(clientes)); } catch (_) {}
+                    } catch (e) { console.warn("Error restando deuda parcial en PB", e); }
+                } else {
+                    cli.saldo = parseFloat(Math.max(0, (parseFloat(cli.saldo) || 0) - m).toFixed(2));
+                    if (!Array.isArray(cli.historial)) cli.historial = [];
+                    cli.historial.push(nuevoHistorial);
+                    try { localStorage.setItem("pos_clientes_v7", JSON.stringify(clientes)); } catch (_) {}
+                }
+            }
+        } else {
+            const nm = {
+                id: ahoraMs,
+                fecha: typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0],
+                hora: new Date().toLocaleTimeString(),
+                cajero: cajeroActivo,
+                sucursal: sucursalVenta,
+                tipo: 'Retiro',
+                monto: m,
+                motivo: `DEVOL. EFECTIVO: ${d.nom}`,
+                id_venta_origen: docVentaReal || folioCorto
+            };
+            if (typeof window.actualizarAcumuladorSesion === 'function') window.actualizarAcumuladorSesion('retiro', m);
+            if (typeof movimientos !== 'undefined') {
+                movimientos.push(nm);
+                try { localStorage.setItem("pos_movimientos_v1", JSON.stringify(movimientos)); } catch (_) {}
+            }
+        }
+
+        vActual.sync_pendiente = true;
+        if (typeof visorIndices !== 'undefined' && typeof currentVisorPos !== 'undefined') visorIndices[currentVisorPos] = vActual;
+        if (typeof ventas !== 'undefined' && Array.isArray(ventas)) {
+            const idx = ventas.findIndex(x =>
+                String(x.id) === docVentaReal ||
+                String(x.doc_id) === docVentaReal ||
+                (folioCorto && String(x.id).endsWith(folioCorto))
+            );
+            if (idx !== -1) ventas[idx] = vActual;
+            try { localStorage.setItem("pos_ventas_v6", JSON.stringify(ventas)); } catch (_) {}
+        }
+        if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(vActual);
+
+        if (typeof pb !== 'undefined' && negocioId && navigator.onLine) {
+            try {
+                const docEsc = docVentaReal.replace(/"/g, '\\"');
+                let registrosPB = await pb.collection("ventas").getFullList({
+                    filter: `negocio_id = "${negocioId}" && doc_id = "${docEsc}"`,
+                    requestKey: null
+                });
+
+                if (registrosPB.length === 0 && folioCorto) {
+                    const folioEsc = folioCorto.replace(/"/g, '\\"');
+                    registrosPB = await pb.collection("ventas").getFullList({
+                        filter: `negocio_id = "${negocioId}" && doc_id ~ "${folioEsc}"`,
+                        requestKey: null
+                    });
+                }
+
+                if (registrosPB.length === 0 && vActual.pb_record_id && vActual.pb_record_id.length === 15) {
+                    registrosPB = [{ id: vActual.pb_record_id, doc_id: docVentaReal }];
+                }
+
+                if (registrosPB.length > 0) {
+                    const { sync_pendiente, pb_record_id, ...ventaLimpiaNube } = vActual;
+                    await Promise.all(registrosPB.map(reg =>
+                        pb.collection("ventas").update(reg.id, {
+                            negocio_id: negocioId,
+                            doc_id: reg.doc_id || docVentaReal,
+                            data: ventaLimpiaNube
+                        }, { requestKey: null })
+                    ));
+                    vActual.pb_record_id = registrosPB[0].id;
+                    vActual.sync_pendiente = false;
+                    if (typeof visorIndices !== 'undefined' && typeof currentVisorPos !== 'undefined') visorIndices[currentVisorPos] = vActual;
+                    if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(vActual);
+                }
+            } catch (e) {
+                console.warn("⚠️ PB rechazó la devolución instantánea:", e);
+            }
+        }
+
+        if (typeof renderI === 'function') renderI();
+        if (typeof renderVisorActivo === 'function') renderVisorActivo();
+        else if (typeof filtrarVisorTickets === 'function') await filtrarVisorTickets();
+    } catch (error) {
+        console.error("Error en devolución:", error);
+    } finally {
+        if (modal) modal.style.opacity = '1';
+        window._devolviendoArticuloActivo = false;
+    }
+};
+
+window._ticketsAnulandoSet = window._ticketsAnulandoSet || new Set();
+
+window.anularVentaVisor = async function() {
+    if (window._anulandoVentaActiva) return;
+
+    const vVisor = (typeof visorIndices !== 'undefined' && typeof currentVisorPos !== 'undefined') ? visorIndices[currentVisorPos] : null;
+    if (!vVisor) { alert("❌ No se encontró la venta en pantalla."); return; }
+
+    const docIdTicket = String(vVisor.doc_id || vVisor.id || '').trim();
+    const folioCortoTicket = String(vVisor.folio || docIdTicket.split('_').pop() || docIdTicket).trim();
+    const vReal = (typeof ventas !== 'undefined' && Array.isArray(ventas))
+        ? (ventas.find(v => (docIdTicket && (String(v.doc_id || '') === docIdTicket || String(v.id || '') === docIdTicket)) || (folioCortoTicket && String(v.folio || '') === folioCortoTicket)) || vVisor)
+        : vVisor;
+
+    if (vReal.anulada || vVisor.anulada || (docIdTicket && window._ticketsAnulandoSet.has(docIdTicket))) {
+        alert("⚠️ Esta venta ya está anulada o se está anulando en este momento.");
+        return;
+    }
+    if (!confirm("¿Anular esta venta?\n\nSe devolverá el stock, se ajustará el dinero en caja y se descontará la deuda del cliente (si aplica).")) return;
+
+    window._anulandoVentaActiva = true;
+    if (docIdTicket) window._ticketsAnulandoSet.add(docIdTicket);
+
+    const modal = document.getElementById('modalVisor');
+    const btnAnular = document.getElementById('btn_anular_visor') || document.getElementById('btn_anular_ticket');
+    if (modal) modal.style.opacity = '0.5';
+    if (btnAnular) { btnAnular.disabled = true; btnAnular.innerText = "⏳ ANULANDO..."; }
+
+    try {
+        const ahoraMs = Date.now();
+        const negocioId = (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id) ? pb.authStore.model.negocio_id : (localStorage.getItem('pos_negocio_id_saas') || '');
+        const cajeroActivo = (typeof usuarioActual !== 'undefined' && usuarioActual) ? usuarioActual : 'Admin';
+        const hoy = typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0];
+        const horaActual = new Date().toLocaleTimeString();
+        const esOffline = !navigator.onLine;
+
+        let registroVentaPB = null;
+        if (typeof pb !== 'undefined' && negocioId && navigator.onLine) {
+            try {
+                const idEsc = (docIdTicket || folioCortoTicket).replace(/"/g, '\\"');
+                let resPB = await pb.collection("ventas").getFullList({ filter: `negocio_id = "${negocioId}" && doc_id = "${idEsc}"`, requestKey: null });
+                if (resPB.length === 0 && folioCortoTicket) {
+                    const folEsc = folioCortoTicket.replace(/"/g, '\\"');
+                    resPB = await pb.collection("ventas").getFullList({ filter: `negocio_id = "${negocioId}" && doc_id ~ "${folEsc}"`, requestKey: null });
+                }
+                if (resPB.length > 0) {
+                    registroVentaPB = resPB[0];
+                    if (registroVentaPB.data?.anulada === true) {
+                        vReal.anulada = true; vVisor.anulada = true; vReal.sync_pendiente = false;
+                        if (window.dbLocal?.ventas) await dbLocal.ventas.put(vReal).catch(() => {});
+                        try { localStorage.setItem("pos_ventas_v6", JSON.stringify(ventas)); } catch (_) {}
+                        alert("⚠️ Esta venta ya había sido anulada desde otra caja o pestaña.");
+                        if (typeof filtrarVisorTickets === 'function') await filtrarVisorTickets();
+                        else if (typeof renderVisorActivo === 'function') renderVisorActivo();
+                        return;
+                    }
+                }
+            } catch (_) {}
+        }
+
+        vReal.anulada = true; vReal.updatedAt = ahoraMs; vReal.sync_pendiente = true; vVisor.anulada = true;
+        if (typeof ventas !== 'undefined' && Array.isArray(ventas)) {
+            const idxV = ventas.findIndex(v => (docIdTicket && (String(v.doc_id || '') === docIdTicket || String(v.id || '') === docIdTicket)) || (folioCortoTicket && String(v.folio || '') === folioCortoTicket));
+            if (idxV !== -1) ventas[idxV] = vReal;
+            try { localStorage.setItem("pos_ventas_v6", JSON.stringify(ventas)); } catch (_) {}
+        }
+        if (window.dbLocal?.ventas) await dbLocal.ventas.put(vReal).catch(() => {});
+
+        const detallesVenta = Array.isArray(vReal.detalles) ? vReal.detalles : (Array.isArray(vReal.items) ? vReal.items : []);
+        const sucursalVenta = String(vReal.sucursal || (typeof sucursalActual !== "undefined" ? sucursalActual : "Matriz")).replace(/📍/g, '').trim();
+
+        for (let d of detallesVenta) {
+            const cantidad = parseFloat(d.can) || 0;
+            if (cantidad <= 0) continue;
+            const codigoVenta = String(d.cod || d.codigo || "").trim();
+            const productoOriginal = (typeof inv !== 'undefined' && inv[codigoVenta]) ? inv[codigoVenta] : null;
+            let codMaestro = String(d.cod_maestro || (productoOriginal ? (productoOriginal.cod_maestro || productoOriginal.grupo || codigoVenta) : codigoVenta)).trim();
+            if (typeof inv !== 'undefined') {
+                if (!inv[codMaestro] && inv[codigoVenta]) codMaestro = codigoVenta;
+                if (!inv[codMaestro]) continue;
+            }
+            const producto = inv[codMaestro];
+            const stockAntes = (typeof obtenerStockRealSucursal === 'function')
+                ? obtenerStockRealSucursal(producto, sucursalVenta)
+                : (parseFloat(producto.stock?.[sucursalVenta] ?? producto.stock ?? producto.existencia ?? 0) || 0);
+            const stockDespues = parseFloat((stockAntes + cantidad).toFixed(3));
+
+            if (typeof inv !== 'undefined' && producto) {
+                if (!producto.stock || typeof producto.stock !== "object") producto.stock = {};
+                producto.stock[sucursalVenta] = stockDespues;
+                producto.updatedAt = ahoraMs;
+                producto.sync_pendiente = true;
+                if (window.dbLocal?.productos) await dbLocal.productos.put(producto).catch(() => {});
+                try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (_) {}
+            }
+
+            const idKardexAnula = `${ahoraMs}_${Math.floor(Math.random() * 1000)}`;
+            const precioUnit = d.subtotal && cantidad > 0 ? (d.subtotal / cantidad) : (parseFloat(d.pv) || 0);
+            let movKardex = {
+                id: idKardexAnula, doc_id: idKardexAnula, timestamp_ms: ahoraMs,
+                fecha: hoy, hora: horaActual, codigo: codMaestro, nombre: d.nom || producto?.nom || 'Producto',
+                tipo: 'ANULACIÓN', cantidad: cantidad, stock_antes: stockAntes, stock_despues: stockDespues,
+                precio: precioUnit, costo: parseFloat(producto?.cos || producto?.costo || 0),
+                sucursal: sucursalVenta, cajero: cajeroActivo, id_venta: docIdTicket || folioCortoTicket,
+                calculado_local: esOffline, origen_calculado_local: esOffline, sync_pendiente: true
+            };
+            if (typeof window.preprocesarMovimientoKardex === 'function') movKardex = window.preprocesarMovimientoKardex(movKardex) || movKardex;
+            if (Array.isArray(window.historialKardex)) window.historialKardex.unshift(movKardex);
+            if (window.dbLocal?.kardex) await dbLocal.kardex.put(movKardex).catch(() => {});
+            window.kardexIndexado = null;
+
+            if (typeof pb !== 'undefined' && negocioId && navigator.onLine) {
+                try {
+                    const { sync_pendiente, _ts, _txt, _suc, ...limpioK } = movKardex;
+                    await pb.collection('kardex').create({ negocio_id: negocioId, doc_id: idKardexAnula, stock_antes: stockAntes, stock_despues: stockDespues, data: limpioK }, { requestKey: null });
+                    movKardex.sync_pendiente = false;
+                    if (window.dbLocal?.kardex) await dbLocal.kardex.put(movKardex).catch(() => {});
+                } catch (_) {}
+                try {
+                    const codEsc = codMaestro.replace(/"/g, '\\"');
+                    const pNube = await pb.collection("inventario").getFirstListItem(`negocio_id = "${negocioId}" && doc_id = "${codEsc}"`, { requestKey: null }).catch(() => null);
+                    if (pNube && pNube.data) {
+                        if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
+                        pNube.data.stock[sucursalVenta] = parseFloat(((parseFloat(pNube.data.stock[sucursalVenta]) || 0) + cantidad).toFixed(3));
+                        pNube.data.updatedAt = Date.now();
+                        const dataLimpia = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(pNube.data) : pNube.data;
+                        await pb.collection("inventario").update(pNube.id, { data: dataLimpia, negocio_id: negocioId }, { requestKey: null });
+                        producto.stock[sucursalVenta] = pNube.data.stock[sucursalVenta];
+                        producto.pb_id = pNube.id; producto.sync_pendiente = false;
+                        if (window.dbLocal?.productos) await dbLocal.productos.put(producto).catch(() => {});
+                        try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (_) {}
+                    }
+                } catch (_) {}
+            }
+        }
+
+        let montoCreditoExacto = 0;
+        const idCliente = String(vReal.cliente_tel || vReal.cliente || vReal.cli || vReal.nom_cliente || vReal.nom || "").trim();
+        if (Array.isArray(vReal.pagos) && vReal.pagos.length > 0) {
+            vReal.pagos.forEach(p => { const m = String(p.metodo || "").toLowerCase(); if (m.includes("crédito") || m.includes("credito")) montoCreditoExacto += (parseFloat(p.montoAplicado) || 0); });
+        } else {
+            const met = String(vReal.metodo || "").toLowerCase();
+            if (met.includes("crédito") || met.includes("credito")) montoCreditoExacto = parseFloat(vReal.total) || 0;
+        }
+
+        if (montoCreditoExacto > 0 && idCliente && typeof clientes !== "undefined") {
+            const claveCliente = clientes[idCliente] ? idCliente : Object.keys(clientes).find(k => k === idCliente || String(clientes[k].nom).trim() === idCliente || String(clientes[k].tel).trim() === idCliente);
+            if (claveCliente && clientes[claveCliente]) {
+                const c = clientes[claveCliente];
+                const nuevoHistorial = { id_venta: docIdTicket || folioCortoTicket, fecha: hoy, hora: horaActual, tipo: "Abono (Anulación de Compra)", monto: montoCreditoExacto, detalle: `Cancelación Ticket #${folioCortoTicket}` };
+                if (typeof pb !== "undefined" && negocioId && navigator.onLine) {
+                    try {
+                        const clNube = await pb.collection("clientes").getFirstListItem(`negocio_id = "${negocioId}" && doc_id = "${claveCliente}"`, { requestKey: null });
+                        clNube.data.saldo = parseFloat(Math.max(0, (parseFloat(clNube.data.saldo) || 0) - montoCreditoExacto).toFixed(2));
+                        if (!Array.isArray(clNube.data.historial)) clNube.data.historial = [];
+                        clNube.data.historial.push(nuevoHistorial);
+                        await pb.collection("clientes").update(clNube.id, { data: clNube.data }, { requestKey: null });
+                        c.saldo = clNube.data.saldo; c.historial = clNube.data.historial;
+                        try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch (_) {}
+                    } catch (_) {}
+                } else {
+                    c.saldo = parseFloat(Math.max(0, (parseFloat(c.saldo) || 0) - montoCreditoExacto).toFixed(2));
+                    if (!Array.isArray(c.historial)) c.historial = [];
+                    c.historial.push(nuevoHistorial);
+                    try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch (_) {}
+                }
+            }
+        }
+
+        let efectivoADescontar = 0, creditoADescontar = 0, incluyoTarjeta = false;
+        if (typeof window.actualizarAcumuladorSesion === 'function') {
+            if (Array.isArray(vReal.pagos) && vReal.pagos.length > 0) {
+                vReal.pagos.forEach(p => {
+                    const m = String(p.metodo || "").toLowerCase(), amt = parseFloat(p.montoAplicado) || 0;
+                    if (m.includes('crédito') || m.includes('credito')) creditoADescontar += amt;
+                    else if (m.includes('tarjeta')) { incluyoTarjeta = true; efectivoADescontar += (amt * 0.95); }
+                    else efectivoADescontar += amt;
+                });
+            } else {
+                const m = String(vReal.metodo || "").toLowerCase(), tot = parseFloat(vReal.total) || 0;
+                if (m.includes('crédito') || m.includes('credito')) creditoADescontar += tot;
+                else if (m.includes('tarjeta')) { incluyoTarjeta = true; efectivoADescontar += (tot * 0.95); }
+                else efectivoADescontar += tot;
+            }
+            if (efectivoADescontar > 0) window.actualizarAcumuladorSesion('anulacion_venta_efectivo', efectivoADescontar);
+            if (creditoADescontar > 0) window.actualizarAcumuladorSesion('anulacion_credito', creditoADescontar);
+        }
+
+        if (typeof pb !== "undefined" && negocioId && navigator.onLine) {
+            try {
+                let pbId = registroVentaPB?.id || (vReal.pb_record_id && vReal.pb_record_id.length === 15 ? vReal.pb_record_id : null);
+                if (!pbId) {
+                    const idEsc = (docIdTicket || folioCortoTicket).replace(/"/g, '\\"');
+                    const res = await pb.collection("ventas").getFirstListItem(`negocio_id = "${negocioId}" && doc_id = "${idEsc}"`, { requestKey: null });
+                    if (res) pbId = res.id;
+                }
+                const { sync_pendiente, pb_record_id, ...ventaLimpia } = vReal;
+                await pb.collection("ventas").update(pbId, { negocio_id: negocioId, doc_id: registroVentaPB?.doc_id || docIdTicket || folioCortoTicket, data: ventaLimpia }, { requestKey: null });
+                vReal.pb_record_id = pbId; vReal.sync_pendiente = false;
+                if (window.dbLocal?.ventas) await dbLocal.ventas.put(vReal).catch(() => {});
+            } catch (_) {}
+        }
+
+        if (typeof actualizarAcumuladorDiario === "function") { try { actualizarAcumuladorDiario(vReal, true); } catch (_) {} }
+
+        let mensajeFinal = "✅ Venta anulada correctamente.\n\n📦 El stock fue devuelto y los saldos fueron ajustados.";
+        if (efectivoADescontar > 0) {
+            mensajeFinal += `\n\n💵 ENTREGAR EN EFECTIVO AL CLIENTE: $${efectivoADescontar.toFixed(2)}`;
+            if (incluyoTarjeta) mensajeFinal += `\n(Se aplicó retención del 5% por comisión bancaria de tarjeta).`;
+        }
+        alert(mensajeFinal);
+
+        if (typeof filtrarVisorTickets === 'function') await filtrarVisorTickets();
+        else if (typeof renderVisorActivo === 'function') renderVisorActivo();
+        if (typeof renderCorte === "function") renderCorte();
+        if (typeof renderTablaInventario === "function") renderTablaInventario();
+        if (typeof renderI === "function") renderI();
+        if (typeof renderClientes === "function") renderClientes();
+    } catch (err) {
+        console.error("Error al anular la venta:", err);
+    } finally {
+        if (modal) modal.style.opacity = '1';
+        if (btnAnular) { btnAnular.disabled = Boolean(vReal?.anulada); btnAnular.innerText = vReal?.anulada ? "❌ ANULADA" : "🔴 ANULAR"; }
+        window._anulandoVentaActiva = false;
+    }
+};
+
+if (!window._listenerOnlineComprasInstalado) {
+    window._listenerOnlineComprasInstalado = true;
+    window.addEventListener('online', () => {
+        setTimeout(() => {
+            if (typeof window.sincronizarComprasPendientes === 'function') window.sincronizarComprasPendientes();
+            if (typeof window.sincronizarProductosPendientes === 'function') window.sincronizarProductosPendientes();
+        }, 1800);
+    });
+}
+
+// ============================================================================
+// 📅 RESUMEN POR DÍAS ANTERIORES (ESTILO DASHBOARD) + FIX VISOR NOCTURNO
+// ============================================================================
+
+window.normalizarFechaPOS = function(f) {
+    if (!f) return '';
+    const s = String(f).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+    if (/^\d{2}\/\d{2}\/\d{4}/.test(s)) {
+        const [d, m, y] = s.split('/');
+        return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+    }
+    return s;
+};
+
+window.abrirResumenDiasAnteriores = async function(diasAtras = 15) {
+    let modal = document.getElementById('modalResumenDiasPOS');
+    if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'modalResumenDiasPOS';
+        modal.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.65);z-index:99999;display:flex;align-items:center;justify-content:center;padding:14px;';
+        document.body.appendChild(modal);
+    }
+
+    const sucActual = (typeof sucursalActual !== 'undefined' ? sucursalActual : '').replace(/📍/g, '').trim();
+
+    modal.innerHTML = `
+        <div style="background:#fff;border-radius:14px;width:100%;max-width:980px;max-height:90vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 45px rgba(0,0,0,0.25);">
+            <div style="padding:14px 18px;background:#1e3a8a;color:#fff;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <div style="font-weight:700;font-size:16px;">📅 Resumen de Ventas por Día</div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <select id="res_dias_sucursal" style="padding:6px 10px;border-radius:8px;border:none;font-size:13px;">
+                        <option value="">Todas las sucursales</option>
+                    </select>
+                    <select id="res_dias_rango" style="padding:6px 10px;border-radius:8px;border:none;font-size:13px;">
+                        <option value="7" ${diasAtras == 7 ? 'selected' : ''}>Últimos 7 días</option>
+                        <option value="15" ${diasAtras == 15 ? 'selected' : ''}>Últimos 15 días</option>
+                        <option value="30" ${diasAtras == 30 ? 'selected' : ''}>Últimos 30 días</option>
+                        <option value="60" ${diasAtras == 60 ? 'selected' : ''}>Últimos 60 días</option>
+                    </select>
+                    <button onclick="document.getElementById('modalResumenDiasPOS').style.display='none'" style="background:#ef4444;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer;">✕</button>
+                </div>
+            </div>
+            <div id="res_dias_kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;padding:14px 18px;background:#f8fafc;border-bottom:1px solid #e2e8f0;"></div>
+            <div style="overflow-y:auto;padding:14px 18px;flex:1;">
+                <table style="width:100%;border-collapse:collapse;font-size:13px;">
+                    <thead>
+                        <tr style="background:#f1f5f9;color:#334155;text-align:left;">
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;">Fecha</th>
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:center;">Tickets</th>
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Efectivo</th>
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Tarjeta</th>
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Transf.</th>
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Crédito</th>
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Total Día</th>
+                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:center;">Detalle</th>
+                        </tr>
+                    </thead>
+                    <tbody id="res_dias_tbody">
+                        <tr><td colspan="8" style="padding:20px;text-align:center;color:#64748b;">⏳ Calculando resumen desde base local...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    `;
+    modal.style.display = 'flex';
+
+    // Cargar todas las ventas desde IndexedDB (y mezclar RAM por si hay recién cobradas)
+    const mapaUnico = new Map();
+    if (window.dbLocal?.ventas) {
+        const todasIDB = await dbLocal.ventas.toArray().catch(() => []);
+        todasIDB.forEach(v => { if (v) mapaUnico.set(String(v.doc_id || v.id), v); });
+    }
+    if (typeof ventas !== 'undefined' && Array.isArray(ventas)) {
+        ventas.forEach(v => { if (v) mapaUnico.set(String(v.doc_id || v.id), v); });
+    }
+    const listaTodas = Array.from(mapaUnico.values());
+
+    // Poblar selector de sucursales
+    const selSuc = document.getElementById('res_dias_sucursal');
+    const sucursalesSet = new Set();
+    listaTodas.forEach(v => {
+        const s = String(v.sucursal || '').replace(/📍/g, '').trim();
+        if (s) sucursalesSet.add(s);
+    });
+    sucursalesSet.forEach(s => {
+        const opt = document.createElement('option');
+        opt.value = s;
+        opt.textContent = s;
+        if (sucActual && s.toLowerCase() === sucActual.toLowerCase()) opt.selected = true;
+        selSuc.appendChild(opt);
+    });
+
+    const pintarTablaResumen = () => {
+        const sucFiltro = selSuc.value.trim().toLowerCase();
+        const maxDias = parseInt(document.getElementById('res_dias_rango').value, 10) || 15;
+
+        const hoyStr = typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().slice(0, 10);
+        const [yy, mm, dd] = hoyStr.split('-').map(Number);
+        const fechaLimite = new Date(yy, mm - 1, dd - (maxDias - 1));
+        const limiteStr = `${fechaLimite.getFullYear()}-${String(fechaLimite.getMonth() + 1).padStart(2, '0')}-${String(fechaLimite.getDate()).padStart(2, '0')}`;
+
+        const porDia = {};
+        let sumTotal = 0, sumEf = 0, sumTa = 0, sumTr = 0, sumCr = 0, sumTickets = 0;
+
+        listaTodas.forEach(v => {
+            if (!v || v.anulada) return;
+            const fechaV = window.normalizarFechaPOS(v.fecha);
+            if (!fechaV || fechaV < limiteStr) return;
+
+            const sucV = String(v.sucursal || '').replace(/📍/g, '').trim().toLowerCase();
+            if (sucFiltro && sucV !== sucFiltro) return;
+
+            if (!porDia[fechaV]) {
+                porDia[fechaV] = { fecha: fechaV, tickets: 0, efectivo: 0, tarjeta: 0, transferencia: 0, credito: 0, total: 0 };
+            }
+            const reg = porDia[fechaV];
+            const totV = parseFloat(v.total) || 0;
+            reg.tickets += 1;
+            reg.total += totV;
+            sumTickets += 1;
+            sumTotal += totV;
+
+            if (Array.isArray(v.pagos) && v.pagos.length > 0) {
+                v.pagos.forEach(p => {
+                    const m = String(p.metodo || '').toLowerCase();
+                    const amt = parseFloat(p.montoAplicado) || 0;
+                    if (m.includes('tarjeta')) { reg.tarjeta += amt; sumTa += amt; }
+                    else if (m.includes('transfer')) { reg.transferencia += amt; sumTr += amt; }
+                    else if (m.includes('crédito') || m.includes('credito')) { reg.credito += amt; sumCr += amt; }
+                    else { reg.efectivo += amt; sumEf += amt; }
+                });
+            } else {
+                const m = String(v.metodo || '').toLowerCase();
+                if (m.includes('tarjeta')) { reg.tarjeta += totV; sumTa += totV; }
+                else if (m.includes('transfer')) { reg.transferencia += totV; sumTr += totV; }
+                else if (m.includes('crédito') || m.includes('credito')) { reg.credito += totV; sumCr += totV; }
+                else { reg.efectivo += totV; sumEf += totV; }
+            }
+        });
+
+        const fmt = n => '$' + n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+        document.getElementById('res_dias_kpis').innerHTML = `
+            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
+                <div style="font-size:11px;color:#64748b;font-weight:600;">TOTAL PERIODO (${sumTickets} tickets)</div>
+                <div style="font-size:18px;font-weight:800;color:#0f172a;">${fmt(sumTotal)}</div>
+            </div>
+            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
+                <div style="font-size:11px;color:#16a34a;font-weight:600;">💵 EFECTIVO</div>
+                <div style="font-size:18px;font-weight:800;color:#15803d;">${fmt(sumEf)}</div>
+            </div>
+            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
+                <div style="font-size:11px;color:#2563eb;font-weight:600;">💳 TARJETA</div>
+                <div style="font-size:18px;font-weight:800;color:#1d4ed8;">${fmt(sumTa)}</div>
+            </div>
+            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
+                <div style="font-size:11px;color:#7c3aed;font-weight:600;">🏦 TRANSF. / CRÉDITO</div>
+                <div style="font-size:18px;font-weight:800;color:#6d28d9;">${fmt(sumTr + sumCr)}</div>
+            </div>
+        `;
+
+        const filas = Object.values(porDia).sort((a, b) => b.fecha.localeCompare(a.fecha));
+        const tbody = document.getElementById('res_dias_tbody');
+
+        if (filas.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="8" style="padding:20px;text-align:center;color:#64748b;">Sin ventas registradas en este rango.</td></tr>`;
+            return;
+        }
+
+        tbody.innerHTML = filas.map(r => `
+            <tr style="border-bottom:1px solid #e2e8f0;">
+                <td style="padding:9px 8px;font-weight:700;color:#1e293b;">${r.fecha === hoyStr ? `🟢 ${r.fecha} (Hoy)` : r.fecha}</td>
+                <td style="padding:9px 8px;text-align:center;">${r.tickets}</td>
+                <td style="padding:9px 8px;text-align:right;color:#15803d;">${fmt(r.efectivo)}</td>
+                <td style="padding:9px 8px;text-align:right;color:#1d4ed8;font-weight:600;">${fmt(r.tarjeta)}</td>
+                <td style="padding:9px 8px;text-align:right;color:#475569;">${fmt(r.transferencia)}</td>
+                <td style="padding:9px 8px;text-align:right;color:#b45309;">${fmt(r.credito)}</td>
+                <td style="padding:9px 8px;text-align:right;font-weight:800;color:#0f172a;">${fmt(r.total)}</td>
+                <td style="padding:9px 8px;text-align:center;">
+                    <button onclick="verTicketsDeFechaExacta('${r.fecha}')" style="background:#2563eb;color:#fff;border:none;border-radius:6px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;">Ver tickets</button>
+                </td>
+            </tr>
+        `).join('');
+    };
+
+    selSuc.onchange = pintarTablaResumen;
+    document.getElementById('res_dias_rango').onchange = pintarTablaResumen;
+    pintarTablaResumen();
+};
+
+// Abre el visor directamente en una fecha específica (incluyendo ventas después de 6:00 PM)
+window.verTicketsDeFechaExacta = async function(fechaISO) {
+    const modalRes = document.getElementById('modalResumenDiasPOS');
+    if (modalRes) modalRes.style.display = 'none';
+
+    if (window.dbLocal?.ventas && typeof ventas !== 'undefined') {
+        const delDia = await dbLocal.ventas.where('fecha').equals(fechaISO).toArray().catch(() => []);
+        delDia.forEach(v => {
+            const idV = String(v.doc_id || v.id);
+            if (!ventas.some(x => String(x.doc_id || x.id) === idV)) {
+                ventas.push(v);
+            }
+        });
+    }
+
+    if (typeof abrirVisorTickets === 'function') abrirVisorTickets();
+    const dateInput = document.getElementById('visor_date');
+    if (dateInput) {
+        dateInput.value = fechaISO;
+        if (typeof filtrarVisorTickets === 'function') await filtrarVisorTickets(true);
+    }
+};
+
+// Inyectar botón "📅 Resumen por Días" junto a visor_date si aún no existe
+setTimeout(() => {
+    const visorDate = document.getElementById('visor_date');
+    if (visorDate && !document.getElementById('btn_resumen_dias_visor')) {
+        const btn = document.createElement('button');
+        btn.id = 'btn_resumen_dias_visor';
+        btn.type = 'button';
+        btn.textContent = '📅 Resumen por Días';
+        btn.style.cssText = 'background:#1e3a8a;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer;margin-left:6px;';
+        btn.onclick = () => window.abrirResumenDiasAnteriores(15);
+        visorDate.parentNode?.insertBefore(btn, visorDate.nextSibling);
+    }
+}, 1500);
+
 window.auditarCapacidadSaaS = async function() {
     console.log("🔍 Iniciando escaneo de capacidad de VENTAS en la nube...");
     const LIMITE_VENTAS = 15000; 
