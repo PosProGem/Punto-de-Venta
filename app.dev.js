@@ -1575,12 +1575,67 @@ window.cargarMasKardex = function(cantidad) {
     renderizarFilasKardex(ultimosResultadosKardex);
 };
 
+window.kardexModoResumen = true; // true = Resumen Diario rápido | false = Detalle movimiento por movimiento
+
+window.alternarModoKardex = function(activarResumen) {
+    window.kardexModoResumen = (typeof activarResumen === 'boolean') ? activarResumen : !window.kardexModoResumen;
+    if (typeof window.filtrarKardex === 'function') window.filtrarKardex();
+};
+
+// Abre el detalle exacto de 1 producto en 1 fecha (descargando solo ese día de PocketBase)
+window.verDetalleKardexDia = async function(fecha, codigo, sucursal) {
+    window.kardexModoResumen = false;
+
+    const searchInput = document.getElementById('kardex_buscar');
+    const dateIni = document.getElementById('kardex_fecha_ini');
+    const dateFin = document.getElementById('kardex_fecha_fin');
+    const sucInput = document.getElementById('kardex_sucursal');
+
+    if (searchInput) searchInput.value = codigo;
+    if (dateIni) dateIni.value = fecha;
+    if (dateFin) dateFin.value = fecha;
+    if (sucInput && sucursal) sucInput.value = sucursal;
+
+    // Descargar de PocketBase solo los movimientos de ese día + código para asegurar 100% de detalle
+    if (typeof pb !== 'undefined' && navigator.onLine) {
+        try {
+            const miNegocioId = (pb.authStore?.model?.negocio_id) || localStorage.getItem('pos_negocio_id_saas');
+            const filtro = miNegocioId
+                ? `negocio_id = "${miNegocioId}" && data.fecha = "${fecha}" && data.codigo = "${codigo}"`
+                : `data.fecha = "${fecha}" && data.codigo = "${codigo}"`;
+
+            const resDia = await pb.collection('kardex').getFullList({
+                filter: filtro,
+                sort: '-created',
+                requestKey: null
+            });
+
+            if (resDia && resDia.length > 0) {
+                kardexIndexado = kardexIndexado || [];
+                resDia.forEach(r => {
+                    let d = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || r);
+                    let idReal = String(r.doc_id || d.id || r.id);
+                    if (!kardexIndexado.some(x => String(x.id) === idReal)) {
+                        const nuevoK = preprocesarMovimientoKardex({ ...d, id: idReal, doc_id: idReal, created: r.created });
+                        kardexIndexado.push(nuevoK);
+                        if (window.dbLocal && dbLocal.kardex) dbLocal.kardex.put(nuevoK).catch(() => {});
+                    }
+                });
+            }
+        } catch (e) {
+            console.warn("⚠️ No se pudo consultar detalle remoto del día:", e);
+        }
+    }
+
+    await ejecutarFiltradoKardex();
+};
+
 async function ejecutarFiltradoKardex() {
     let searchInput = document.getElementById('kardex_buscar');
     let dateIni = document.getElementById('kardex_fecha_ini');
     let dateFin = document.getElementById('kardex_fecha_fin');
     let sucInput = document.getElementById('kardex_sucursal');
-    let tablaCuerpo = document.querySelector('#kardex-tab tbody'); 
+    let tablaCuerpo = document.querySelector('#kardex-tab tbody');
 
     if (!tablaCuerpo) return;
 
@@ -1588,33 +1643,74 @@ async function ejecutarFiltradoKardex() {
     let fIniVal = dateIni ? dateIni.value : '';
     let fFinVal = dateFin ? dateFin.value : '';
 
-    // Función normalizadora (sin acentos, mayúsculas y limpia)
     const norm = (t) => String(t || '').toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+    let sucValorReal = sucInput ? sucInput.value.trim() : '';
+    let sucFiltro = norm(sucValorReal);
 
-    let sucFiltro = sucInput ? norm(sucInput.value) : '';
-
-    // 🛡️ 1. DETECCIÓN DIRECTA POR ID
     let tipoSelect = document.getElementById('kardex_tipo');
     let tipoSeleccionado = tipoSelect ? tipoSelect.value.trim() : "";
     let filtroNorm = norm(tipoSeleccionado);
 
-    // 🛡️ 2. COMPARADOR DIRECTO CONTRA LOS VALUES DE TU HTML
+    // =========================================================================
+    // ⚡ RUTA RÁPIDA: MODO RESUMEN DIARIO (kardex_resumenes + hoy en vivo)
+    // =========================================================================
+    const usarResumen = window.kardexModoResumen && !filtroNorm && typeof window.consultarKardexRapido === 'function';
+
+    if (usarResumen) {
+        tablaCuerpo.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:20px; color:#0d6efd;">⚡ Consultando resúmenes diarios...</td></tr>';
+
+        const hoy = (typeof getFechaLocal === 'function') ? getFechaLocal() : new Date().toISOString().split('T')[0];
+        let d7 = new Date();
+        d7.setDate(d7.getDate() - 7);
+        const hace7Dias = `${d7.getFullYear()}-${String(d7.getMonth() + 1).padStart(2, '0')}-${String(d7.getDate()).padStart(2, '0')}`;
+
+        const rIni = fIniVal || hace7Dias;
+        const rFin = fFinVal || hoy;
+        const sucConsulta = (sucValorReal && !sucFiltro.includes("TODA"))
+            ? sucValorReal
+            : (typeof sucursalActual !== 'undefined' ? sucursalActual : '');
+
+        let filasResumen = await window.consultarKardexRapido(rIni, rFin, sucConsulta, '');
+
+        // Filtrar por texto de búsqueda (código o nombre)
+        let terms = txt ? txt.split(/\s+/) : [];
+        if (terms.length > 0) {
+            filasResumen = filasResumen.filter(item => {
+                const textoItem = `${item.codigo || ''} ${item.nom || ''}`.toLowerCase();
+                return terms.every(t => textoItem.includes(t));
+            });
+        }
+
+        // Ordenar por fecha descendente y luego por mayor cantidad de movimientos
+        filasResumen.sort((a, b) => {
+            if (b.fecha !== a.fecha) return b.fecha.localeCompare(a.fecha);
+            return (b.movs || 0) - (a.movs || 0);
+        });
+
+        ultimosResultadosKardex = filasResumen.map(item => ({
+            ...item,
+            esFilaResumen: true,
+            sucursal: sucConsulta || '-'
+        }));
+
+        renderizarFilasKardex(ultimosResultadosKardex);
+        return;
+    }
+
+    // =========================================================================
+    // 📋 RUTA DETALLADA: MOVIMIENTO POR MOVIMIENTO (tu lógica original)
+    // =========================================================================
     const coincideTipo = (tipoItem, filtro) => {
-        if (!filtro) return true; // Si es "" significa "Todos"
-
+        if (!filtro) return true;
         let itemNorm = norm(tipoItem);
-
         if (itemNorm === filtro) return true;
-
         if (filtro === 'EDICION' && (itemNorm.includes('EDICION') || itemNorm.includes('MANUAL'))) return true;
         if (filtro === 'AJUSTE' && itemNorm.includes('AJUSTE')) return true;
         if (filtro === 'ANULACION' && (itemNorm.includes('ANULACION') || itemNorm.includes('CANCELACION'))) return true;
         if (filtro.includes('TRANSFERENCIA') && itemNorm.includes(filtro)) return true;
-
         return itemNorm.includes(filtro);
     };
 
-    // 1. CARGA LOCAL
     if (!kardexIndexado) {
         let mapa = new Map();
         let enMemoria = window.historialKardex || window.kardex || [];
@@ -1628,16 +1724,13 @@ async function ejecutarFiltradoKardex() {
                         mapa.set(String(k.id), preprocesarMovimientoKardex(k));
                     }
                 });
-            } catch(e) {}
+            } catch (e) {}
         }
         kardexIndexado = Array.from(mapa.values());
     }
 
-    // 2. CONSULTA REMOTA INTELIGENTE A POCKETBASE
     if (txt && txt.length >= 3 && typeof pb !== 'undefined') {
         let terminoClave = txt.match(/\d+/) ? txt.match(/\d+/)[0] : txt.split(/\s+/)[0];
-        console.log(`☁️ Buscando en la nube movimientos para: "${terminoClave}"...`);
-
         let filtrosAProbar = [
             `data.codigo ~ "${terminoClave}" || data.nombre ~ "${terminoClave}"`,
             `data.codigo = "${terminoClave}"`,
@@ -1653,10 +1746,7 @@ async function ejecutarFiltradoKardex() {
                     sort: '-created',
                     requestKey: null
                 });
-                if (resNube && resNube.items) {
-                    console.log(`✅ Conexión exitosa a la nube con filtro: [${f}]`);
-                    break; 
-                }
+                if (resNube && resNube.items) break;
             } catch (errIntento) {}
         }
 
@@ -1664,51 +1754,38 @@ async function ejecutarFiltradoKardex() {
             let nuevosAgregados = 0;
             resNube.items.forEach(r => {
                 let d = r.data || r;
-                if (typeof d === 'string') {
-                    try { d = JSON.parse(d); } catch(e) {}
-                }
+                if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) {} }
                 let idReal = String(r.doc_id || d.id || r.id);
-                
+
                 if (!kardexIndexado.some(x => String(x.id) === idReal)) {
-                    let nuevoK = preprocesarMovimientoKardex({
-                        ...d,
-                        id: idReal,
-                        doc_id: idReal,
-                        created: r.created
-                    });
+                    let nuevoK = preprocesarMovimientoKardex({ ...d, id: idReal, doc_id: idReal, created: r.created });
                     kardexIndexado.push(nuevoK);
                     nuevosAgregados++;
                     if (window.dbLocal && dbLocal.kardex) dbLocal.kardex.put(nuevoK).catch(() => {});
                 }
             });
 
-            if (nuevosAgregados > 0) {
-                console.log(`📥 ${nuevosAgregados} movimientos históricos recuperados e integrados.`);
-                if (typeof window.recalcularKardexCalculadoLocal === 'function') {
-                    await window.recalcularKardexCalculadoLocal();
-
-                    // Reconstruir el índice con los stocks ya recalculados
-                    let mapaRecalc = new Map();
-                    (window.historialKardex || []).forEach(k => {
-                        if (k && k.id) mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
-                    });
-                    if (window.dbLocal && dbLocal.kardex) {
-                        try {
-                            let enDiscoRecalc = await dbLocal.kardex.toArray();
-                            enDiscoRecalc.forEach(k => {
-                                if (k && k.id && !mapaRecalc.has(String(k.id))) {
-                                    mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
-                                }
-                            });
-                        } catch (e) {}
-                    }
-                    kardexIndexado = Array.from(mapaRecalc.values());
+            if (nuevosAgregados > 0 && typeof window.recalcularKardexCalculadoLocal === 'function') {
+                await window.recalcularKardexCalculadoLocal();
+                let mapaRecalc = new Map();
+                (window.historialKardex || []).forEach(k => {
+                    if (k && k.id) mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
+                });
+                if (window.dbLocal && dbLocal.kardex) {
+                    try {
+                        let enDiscoRecalc = await dbLocal.kardex.toArray();
+                        enDiscoRecalc.forEach(k => {
+                            if (k && k.id && !mapaRecalc.has(String(k.id))) {
+                                mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
+                            }
+                        });
+                    } catch (e) {}
                 }
+                kardexIndexado = Array.from(mapaRecalc.values());
             }
         }
     }
 
-    // Helper tolerante a fechas ISO (YYYY-MM-DD) y formatos locales (DD/MM/YYYY)
     const parseFechaMs = (fStr, esFin = false) => {
         if (!fStr) return null;
         let str = String(fStr).trim();
@@ -1729,11 +1806,8 @@ async function ejecutarFiltradoKardex() {
     let tsFin = parseFechaMs(fFinVal, true);
     let terms = txt ? txt.split(/\s+/) : [];
 
-    // 3. FILTRADO (CORREGIDO: usa filtroNorm)
     ultimosResultadosKardex = kardexIndexado.filter(k => {
-        if (sucFiltro && !sucFiltro.includes("TODA") && norm(k.sucursal) !== sucFiltro) {
-            return false;
-        }
+        if (sucFiltro && !sucFiltro.includes("TODA") && norm(k.sucursal) !== sucFiltro) return false;
         if (!coincideTipo(k.tipo, filtroNorm)) return false;
         if (tsIni !== null && k._ts < tsIni) return false;
         if (tsFin !== null && k._ts > tsFin) return false;
@@ -1741,13 +1815,12 @@ async function ejecutarFiltradoKardex() {
         return true;
     });
 
-    // 4. ORDENAR Y RENDERIZAR
     ultimosResultadosKardex.sort((a, b) => b._ts - a._ts);
     renderizarFilasKardex(ultimosResultadosKardex);
 
-    // 5. ETIQUETA VISUAL PARA MOVIMIENTOS CALCULADOS DESDE MEMORIA LOCAL
-    const filasRenderizadas = tablaCuerpo.querySelectorAll('tr');
-    filasRenderizadas.forEach((tr, idx) => {
+    const filasRenderizadas = tablaCuerpo.querySelectorAll('tr[data-kardex-idx]');
+    filasRenderizadas.forEach((tr) => {
+        const idx = parseInt(tr.getAttribute('data-kardex-idx'), 10);
         const mov = ultimosResultadosKardex[idx];
         if (!mov || !mov.calculado_local) return;
 
@@ -1764,22 +1837,90 @@ async function ejecutarFiltradoKardex() {
         }
     });
 }
+
 function renderizarFilasKardex(resultado) {
-    let tablaCuerpo = document.querySelector('#kardex-tab tbody'); 
+    let tablaCuerpo = document.querySelector('#kardex-tab tbody');
     if (!tablaCuerpo) return;
 
+    // Barra superior ligera para cambiar entre Resumen Diario y Detalle
+    let html = `
+        <tr style="background:#f1f5f9;">
+            <td colspan="10" style="padding:8px 12px; display:table-cell;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                    <span style="font-size:12px; font-weight:700; color:#334155;">
+                        ${window.kardexModoResumen ? '⚡ Vista: Resumen Diario (Rápido)' : '📋 Vista: Detalle de Movimientos'}
+                    </span>
+                    <button type="button" onclick="window.alternarModoKardex()" style="background:${window.kardexModoResumen ? '#0d6efd' : '#198754'}; color:#fff; border:none; padding:5px 12px; border-radius:6px; font-size:12px; font-weight:bold; cursor:pointer;">
+                        ${window.kardexModoResumen ? '📋 Cambiar a Vista Detallada' : '⚡ Volver a Resumen Diario'}
+                    </button>
+                </div>
+            </td>
+        </tr>
+    `;
+
     if (resultado.length === 0) {
-        tablaCuerpo.innerHTML = `<tr><td colspan="10" style="text-align:center; padding: 25px; color:#777;">No se encontraron movimientos para esta búsqueda.</td></tr>`;
+        tablaCuerpo.innerHTML = html + `<tr><td colspan="10" style="text-align:center; padding: 25px; color:#777;">No se encontraron movimientos para esta búsqueda.</td></tr>`;
         return;
     }
 
     let filas = resultado.slice(0, window.kardexLimiteActual);
-    let html = '';
 
-    filas.forEach(r => {
+    filas.forEach((r, idx) => {
+        if (r.esFilaResumen) {
+            const neto = parseFloat(((r.entradas || 0) - (r.ventas || 0) + (r.otros || 0)).toFixed(3));
+            const colorNeto = neto < 0 ? '#d32f2f' : '#2e7d32';
+            const signoNeto = neto > 0 ? '+' : '';
+            const codEsc = String(r.codigo || '').replace(/'/g, "\\'");
+            const sucEsc = String(r.sucursal || '').replace(/'/g, "\\'");
+
+            html += `
+                <tr style="border-bottom: 1px solid #eaeaea;" onmouseover="this.style.backgroundColor='#f4f8ff'" onmouseout="this.style.backgroundColor='transparent'">
+                    <td style="padding: 10px; font-size: 12px; color: #333; vertical-align: middle;">
+                        <b>${r.fecha}</b><br>
+                        <span style="color:#0d6efd; font-size: 10px; font-weight:bold;">${r.esResumen ? '📦 Consolidado' : '🟢 Hoy (En vivo)'}</span>
+                    </td>
+                    <td style="padding: 10px; vertical-align: middle; line-height: 1.3;">
+                        <span style="font-size: 13px; font-weight: 700; color: #111;">${r.nom || 'Producto'}</span><br>
+                        <span style="font-size: 11px; color: #777;">${r.codigo || '-'}</span>
+                    </td>
+                    <td style="padding: 10px; vertical-align: middle;">
+                        <span style="display:inline-block; padding:3px 6px; border-radius:4px; font-size:10px; font-weight:bold; background:#e7f1ff; color:#0d6efd;">
+                            RESUMEN (${r.movs || 0} movs)
+                        </span><br>
+                        <button type="button" onclick="window.verDetalleKardexDia('${r.fecha}', '${codEsc}', '${sucEsc}')" style="margin-top:4px; background:#fff; border:1px solid #0d6efd; color:#0d6efd; border-radius:4px; padding:2px 7px; font-size:10px; font-weight:bold; cursor:pointer;">
+                            🔍 Ver detalle
+                        </button>
+                    </td>
+                    <td style="padding: 10px; font-weight: 800; font-size: 13px; text-align:center; vertical-align: middle; color: ${colorNeto};">
+                        ${signoNeto}${neto}
+                    </td>
+                    <td style="padding: 10px; font-size: 13px; text-align:center; color:#777; vertical-align: middle;">
+                        ${Number(parseFloat(r.inicial || 0).toFixed(3))}
+                    </td>
+                    <td style="padding: 10px; font-size: 13px; text-align:center; font-weight: 800; color: #000; vertical-align: middle; background-color: #fafafa;">
+                        ${Number(parseFloat(r.final || 0).toFixed(3))}
+                    </td>
+                    <td style="padding: 10px; font-size: 11px; text-align:right; vertical-align: middle; color:#2e7d32; font-weight:700;">
+                        +${Number(parseFloat(r.entradas || 0).toFixed(3))} Ent.
+                    </td>
+                    <td style="padding: 10px; font-size: 11px; text-align:right; vertical-align: middle; color:#d32f2f; font-weight:700;">
+                        -${Number(parseFloat(r.ventas || 0).toFixed(3))} Ven.
+                    </td>
+                    <td style="padding: 10px; font-size: 12px; vertical-align: middle;">
+                        ${r.sucursal || '-'}
+                    </td>
+                    <td style="padding: 10px; font-size: 11px; vertical-align: middle; color:#666;">
+                        Resumen Día
+                    </td>
+                </tr>
+            `;
+            return;
+        }
+
+        // Fila detallada normal
         let esSalida = (r.cantidad < 0 || String(r.tipo).toUpperCase() === 'VENTA');
-        let colorTexto = esSalida ? '#d32f2f' : '#2e7d32'; 
-        let bgBadge = esSalida ? '#ffebee' : '#e8f5e9'; 
+        let colorTexto = esSalida ? '#d32f2f' : '#2e7d32';
+        let bgBadge = esSalida ? '#ffebee' : '#e8f5e9';
         let signo = r.cantidad > 0 ? '+' : '';
         let precioVal = parseFloat(r.precio || 0).toFixed(2);
         let costoVal = parseFloat(r.costo || 0).toFixed(2);
@@ -1788,7 +1929,7 @@ function renderizarFilasKardex(resultado) {
         let sDesp = (r.stock_despues !== undefined && !isNaN(r.stock_despues)) ? Number(parseFloat(r.stock_despues).toFixed(3)) : '-';
 
         html += `
-            <tr style="border-bottom: 1px solid #eaeaea;" onmouseover="this.style.backgroundColor='#f4f8ff'" onmouseout="this.style.backgroundColor='transparent'">
+            <tr data-kardex-idx="${idx}" style="border-bottom: 1px solid #eaeaea;" onmouseover="this.style.backgroundColor='#f4f8ff'" onmouseout="this.style.backgroundColor='transparent'">
                 <td style="padding: 10px; font-size: 12px; color: #333; vertical-align: middle;">
                     ${r.fecha} <br> <span style="color:#888; font-size: 11px;">${r.hora || ''}</span>
                 </td>
@@ -1832,7 +1973,7 @@ function renderizarFilasKardex(resultado) {
             <tr>
                 <td colspan="10" style="text-align:center; padding: 16px; background:#f8f9fa; border-top: 1px solid #e2e8f0;">
                     <div style="font-size: 13px; color: #555; margin-bottom: 10px;">
-                        Mostrando <b>${filas.length}</b> de <b>${resultado.length}</b> movimientos encontrados.
+                        Mostrando <b>${filas.length}</b> de <b>${resultado.length}</b> registros encontrados.
                     </div>
                     <div style="display: inline-flex; gap: 10px;">
                         <button type="button" onclick="window.cargarMasKardex(50)" style="background:#007bff; color:#fff; border:none; padding:7px 15px; border-radius:5px; font-weight:bold; font-size:12px; cursor:pointer;">
@@ -4816,8 +4957,15 @@ window.ejecutarConsolidadorFantasma = async function() {
                 }
             }
         }
+        
     } catch (e) {
         console.warn("⚠️ Error en el consolidador fantasma:", e);
+    }
+    
+
+    // Siempre corre al final en segundo plano, aunque no haya resúmenes de ventas nuevos
+    if (typeof window.ejecutarConsolidadorKardex === 'function') {
+        window.ejecutarConsolidadorKardex(7).catch(() => {});
     }
 };
 // =========================================================================
@@ -17663,6 +17811,186 @@ window.cerrarModalLegal = function() {
     const modal = document.getElementById('modalLegal');
     if (modal) modal.style.display = 'none';
 };
+
+// ======================================================================
+// 📦 RESUMEN DIARIO DE KARDEX (CONSOLIDADOR + CONSULTA RÁPIDA)
+// ======================================================================
+
+window.consolidarResumenKardexDia = async function(fechaObjetivo, sucursalObjetivo) {
+    if (typeof pb === 'undefined' || !navigator.onLine) return null;
+    const miNegocioId = (pb.authStore && pb.authStore.model && pb.authStore.model.negocio_id)
+        ? pb.authStore.model.negocio_id
+        : localStorage.getItem('pos_negocio_id_saas');
+    if (!miNegocioId || !fechaObjetivo || !sucursalObjetivo) return null;
+
+    const docId = `${fechaObjetivo}_${sucursalObjetivo}`;
+
+    // 1. Descargar solo los movimientos de ese día y negocio
+    const movsDia = await pb.collection('kardex').getFullList({
+        filter: `negocio_id = "${miNegocioId}" && data.fecha = "${fechaObjetivo}"`,
+        sort: 'created',
+        requestKey: null
+    });
+
+    // Filtrar por sucursal y ordenar cronológicamente por timestamp_ms
+    const movsSuc = movsDia
+        .map(r => r.data || r)
+        .filter(m => String(m.sucursal || '') === String(sucursalObjetivo))
+        .sort((a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0));
+
+    const productos = {};
+
+    for (const m of movsSuc) {
+        const cod = String(m.codigo || '').trim();
+        if (!cod) continue;
+
+        const cant = parseFloat(m.cantidad) || 0;
+        const tipo = String(m.tipo || '').toUpperCase();
+
+        if (!productos[cod]) {
+            productos[cod] = {
+                nom: m.nombre || 'Producto',
+                inicial: parseFloat(m.stock_antes) || 0,
+                entradas: 0,
+                ventas: 0,
+                otros: 0,
+                final: parseFloat(m.stock_despues) || 0,
+                movs: 0
+            };
+        }
+
+        const p = productos[cod];
+        if (tipo === 'VENTA') {
+            p.ventas = parseFloat((p.ventas + Math.abs(cant)).toFixed(3));
+        } else if (cant > 0) {
+            p.entradas = parseFloat((p.entradas + cant).toFixed(3));
+        } else {
+            p.otros = parseFloat((p.otros + cant).toFixed(3));
+        }
+
+        p.final = parseFloat(m.stock_despues) || p.final;
+        p.movs += 1;
+    }
+
+    // 2. Guardar o actualizar el resumen único de ese día
+    const existente = await pb.collection('kardex_resumenes')
+        .getFirstListItem(`negocio_id = "${miNegocioId}" && doc_id = "${docId}"`, { requestKey: null })
+        .catch(() => null);
+
+    const payload = {
+        negocio_id: miNegocioId,
+        doc_id: docId,
+        fecha: fechaObjetivo,
+        sucursal: sucursalObjetivo,
+        productos
+    };
+
+    if (existente) {
+        await pb.collection('kardex_resumenes').update(existente.id, payload, { requestKey: null });
+    } else {
+        await pb.collection('kardex_resumenes').create(payload, { requestKey: null });
+    }
+
+    console.log(`📦 Resumen Kardex consolidado: ${docId} (${Object.keys(productos).length} productos)`);
+    return payload;
+};
+
+// Llamar dentro de tu Consolidador Fantasma (solo procesa días cerrados que falten)
+window.ejecutarConsolidadorKardex = async function(diasAtras = 7) {
+    if (typeof pb === 'undefined' || !navigator.onLine) return;
+    const suc = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
+    const miNegocioId = (pb.authStore && pb.authStore.model && pb.authStore.model.negocio_id)
+        ? pb.authStore.model.negocio_id
+        : localStorage.getItem('pos_negocio_id_saas');
+    if (!suc || !miNegocioId) return;
+
+    const fechasRevisar = [];
+    for (let i = 1; i <= diasAtras; i++) { // Empieza en 1 = ayer (nunca congela HOY)
+        const d = new Date();
+        d.setDate(d.getDate() - i);
+        const f = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        fechasRevisar.push(f);
+    }
+
+    const existentes = await pb.collection('kardex_resumenes').getFullList({
+        filter: `negocio_id = "${miNegocioId}" && sucursal = "${suc}" && fecha >= "${fechasRevisar[fechasRevisar.length - 1]}"`,
+        fields: 'fecha',
+        requestKey: null
+    }).catch(() => []);
+
+    const setExistentes = new Set(existentes.map(r => r.fecha));
+
+    for (const fecha of fechasRevisar) {
+        if (!setExistentes.has(fecha)) {
+            await window.consolidarResumenKardexDia(fecha, suc);
+        }
+    }
+};
+
+// Consulta ultrarrápida para tu pantalla de Kardex
+window.consultarKardexRapido = async function(fechaIni, fechaFin, sucursal, codigoFiltro = '') {
+    const miNegocioId = (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id)
+        ? pb.authStore.model.negocio_id
+        : localStorage.getItem('pos_negocio_id_saas');
+    const hoy = (typeof getFechaLocal === 'function') ? getFechaLocal() : new Date().toISOString().split('T')[0];
+
+    const filas = [];
+
+    // 1. Días pasados desde kardex_resumenes (1 sola petición ligera)
+    if (typeof pb !== 'undefined' && navigator.onLine && fechaIni < hoy) {
+        const res = await pb.collection('kardex_resumenes').getFullList({
+            filter: `negocio_id = "${miNegocioId}" && sucursal = "${sucursal}" && fecha >= "${fechaIni}" && fecha <= "${fechaFin}"`,
+            sort: '-fecha',
+            requestKey: null
+        }).catch(() => []);
+
+        for (const dia of res) {
+            const mapa = dia.productos || {};
+            for (const [cod, info] of Object.entries(mapa)) {
+                if (codigoFiltro && cod !== String(codigoFiltro)) continue;
+                filas.push({ fecha: dia.fecha, codigo: cod, ...info, esResumen: true });
+            }
+        }
+    }
+
+    // 2. Si el rango incluye HOY, agregamos lo de hoy desde memoria/local al vuelo
+    if (fechaFin >= hoy && Array.isArray(window.historialKardex)) {
+        const movsHoy = window.historialKardex
+            .filter(m => m.fecha === hoy && m.sucursal === sucursal && (!codigoFiltro || String(m.codigo) === String(codigoFiltro)))
+            .sort((a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0));
+
+        const mapaHoy = {};
+        for (const m of movsHoy) {
+            const cod = String(m.codigo);
+            const cant = parseFloat(m.cantidad) || 0;
+            const tipo = String(m.tipo || '').toUpperCase();
+            if (!mapaHoy[cod]) {
+                mapaHoy[cod] = {
+                    fecha: hoy,
+                    codigo: cod,
+                    nom: m.nombre || 'Producto',
+                    inicial: parseFloat(m.stock_antes) || 0,
+                    entradas: 0,
+                    ventas: 0,
+                    otros: 0,
+                    final: parseFloat(m.stock_despues) || 0,
+                    movs: 0,
+                    esResumen: false
+                };
+            }
+            const p = mapaHoy[cod];
+            if (tipo === 'VENTA') p.ventas = parseFloat((p.ventas + Math.abs(cant)).toFixed(3));
+            else if (cant > 0) p.entradas = parseFloat((p.entradas + cant).toFixed(3));
+            else p.otros = parseFloat((p.otros + cant).toFixed(3));
+            p.final = parseFloat(m.stock_despues) || p.final;
+            p.movs += 1;
+        }
+        filas.unshift(...Object.values(mapaHoy));
+    }
+
+    return filas;
+};
+
 window.auditarCapacidadSaaS = async function() {
     console.log("🔍 Iniciando escaneo de capacidad de VENTAS en la nube...");
     const LIMITE_VENTAS = 15000; 
