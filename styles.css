@@ -194,51 +194,98 @@ tbody tr { height: auto !important; }
 /* ======================================================= */
 
 @media print {
-    body * { visibility: hidden !important; }
-    .no-print { display: none !important; }
-    @page { margin: 0; padding: 0; }
+    @page {
+        margin: 0 !important;
+        padding: 0 !important;
+        size: 58mm auto !important;
+    }
 
-    .print-active, .print-active * {
+    html, body {
+        width: 56mm !important;
+        height: auto !important;
+        min-height: 0 !important;
+        max-height: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
+        overflow: hidden !important;
+    }
+
+    /* Oculta TODO lo que no sea el ticket, ni hijo del ticket, ni su contenedor directo */
+    body *:not(.print-active):not(.print-active *):not(:has(.print-active)),
+    .no-print {
+        display: none !important;
+    }
+
+    /* Limpia márgenes, bordes y sombras de cualquier contenedor padre del ticket */
+    body *:has(.print-active) {
+        position: static !important;
+        display: block !important;
+        width: 56mm !important;
+        max-width: 56mm !important;
+        height: auto !important;
+        min-height: 0 !important;
+        max-height: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: none !important;
+        border-radius: 0 !important;
+        box-shadow: none !important;
+        background: #ffffff !important;
+        overflow: visible !important;
+    }
+
+    .print-active,
+    .print-active * {
+        box-sizing: border-box !important;
         visibility: visible !important;
         color: #000000 !important;
-        font-family: 'Courier New', Courier, monospace !important;
-        font-weight: 900 !important; 
-        font-size: var(--ticket-font, 14px) !important; 
-        line-height: 1.2 !important;
+        font-family: "Courier New", Courier, monospace !important;
+        font-weight: 900 !important;
+        font-size: var(--ticket-font, 12px) !important;
+        line-height: 1.12 !important;
         -webkit-print-color-adjust: exact !important;
         print-color-adjust: exact !important;
     }
 
     .print-active {
-        position: absolute !important;
-        left: 0 !important;
-        top: 0 !important;
+        position: static !important;
+        display: block !important;
         width: 56mm !important;
         max-width: 56mm !important;
+        height: auto !important;
+        min-height: 0 !important;
         margin: 0 !important;
-        padding: 0 !important;
-        background: #fff !important;
+        padding: 1mm 1.5mm 2mm 1.5mm !important;
+        background: #ffffff !important;
         border: none !important;
+        border-radius: 0 !important;
+        box-shadow: none !important;
     }
 
-    .print-active table { 
-        width: 100% !important; 
-        table-layout: fixed !important; 
+    .print-active table {
+        width: 100% !important;
+        table-layout: fixed !important;
         border-collapse: collapse !important;
     }
-    
+
     .print-active th:nth-child(1), .print-active td:nth-child(1) { width: 15% !important; }
     .print-active th:nth-child(2), .print-active td:nth-child(2) { width: 50% !important; }
     .print-active th:nth-child(3), .print-active td:nth-child(3) { width: 35% !important; text-align: right !important; }
 
-    .print-active th, .print-active td { 
-        padding: 5px 0 !important; 
-        word-wrap: break-word !important; 
-        border-bottom: 2px solid #000 !important; 
+    .print-active th, .print-active td {
+        padding: 2px 0 !important;
+        overflow-wrap: break-word !important;
+        border-bottom: 1px solid #000000 !important;
     }
-    
-  .print-active h2, .print-active .total-gigante {
-        font-size: calc(var(--ticket-font, 14px) + 6px) !important;
+
+    .print-active p, .print-active h1, .print-active h2, .print-active h3 {
+        margin: 1px 0 !important;
+        padding: 0 !important;
+    }
+
+    .print-active h2, .print-active .total-gigante {
+        font-size: calc(var(--ticket-font, 12px) + 5px) !important;
     }
 }
 
