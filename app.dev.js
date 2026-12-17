@@ -3285,6 +3285,7 @@ function renderTablaInventario() {
 }
 
 
+
 function getVirtualStock(p) { 
     if(p.tipo === 'kit') {
         let max = Infinity; 
@@ -4865,102 +4866,115 @@ window.ventaEnProceso = false;
 window.confirmarVenta = async function(cambioFinal = 0) {
     if (typeof carV === 'undefined' || !carV || carV.length === 0) {
         console.warn("🛒 Carrito vacío. Bloqueando venta.");
-        return; 
+        return;
     }
 
-    let tiempoActual = Date.now();
-    if (window.ventaEnProceso || (window.ultimoEnterVenta && (tiempoActual - window.ultimoEnterVenta) < 3000)) {
-        return; 
+    const tiempoActual = Date.now();
+    if (window.ventaEnProceso || (window.ultimoEnterVenta && (tiempoActual - window.ultimoEnterVenta) < 600)) {
+        return;
     }
-    
-    window.ultimoEnterVenta = tiempoActual;
+
+    let elTot = document.getElementById('v_total');
+    let tot = elTot ? parseFloat(elTot.innerText) : 0;
+    if (tot <= 0 || isNaN(tot)) return;
+
     window.ventaEnProceso = true;
+    const btnCobro = document.getElementById('btn_cobro_normal');
+    const txtBtnPrevio = btnCobro ? btnCobro.innerText : '';
+    if (btnCobro) {
+        btnCobro.disabled = true;
+        btnCobro.innerText = '⏳ PROCESANDO...';
+    }
 
     try {
-        let tot = parseFloat(document.getElementById('v_total').innerText); 
-        if(tot <= 0 || isNaN(tot)) return;
+        const elRecibido = document.getElementById('m_recibido');
+        const valRecibido = elRecibido ? parseFloat(elRecibido.value) : 0;
 
-        let elRecibido = document.getElementById('m_recibido');
-        let valRecibido = elRecibido ? parseFloat(elRecibido.value) : 0;
-        
-        let pagosActuales = typeof pagosCobro !== 'undefined' ? pagosCobro : (window.pagosCobro || []);
+        const pagosActuales = typeof pagosCobro !== 'undefined' ? pagosCobro : (window.pagosCobro || []);
+        const copiaPagos = JSON.parse(JSON.stringify(pagosActuales));
         let sumaEntregada = 0;
         let nombresClientes = [];
-        let idVentaNueva = Date.now() + "_" + sucursalActual + "_" + String(Math.floor(Math.random() * 1000000));
-        let miNegocioId = (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id)
+        const suc = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
+        const usr = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
+        const idVentaNueva = Date.now() + "_" + suc + "_" + String(Math.floor(Math.random() * 1000000));
+        const miNegocioId = (typeof pb !== 'undefined' && pb.authStore && pb.authStore.model && pb.authStore.model.negocio_id)
             ? pb.authStore.model.negocio_id
             : localStorage.getItem('pos_negocio_id_saas');
 
+        const hoy = (typeof getFechaLocal === 'function') ? getFechaLocal() : new Date().toISOString().split('T')[0];
+        const horaVenta = new Date().toLocaleTimeString();
+        const creditosParaSincronizar = [];
+
+        // 1️⃣ VALIDACIÓN DE PAGOS Y CRÉDITOS EN RAM
         if (Array.isArray(pagosActuales) && pagosActuales.length > 0) {
             for (let p of pagosActuales) {
                 sumaEntregada += (parseFloat(p.montoEntregado) || parseFloat(p.montoAplicado) || 0);
                 let metodoLimpio = p.metodo ? p.metodo.trim().toLowerCase() : '';
-                
-                if(metodoLimpio === 'crédito' || metodoLimpio === 'credito') {
+
+                if (metodoLimpio === 'crédito' || metodoLimpio === 'credito') {
                     let telCliente = p.cliente_tel || (typeof window.telVentaActual !== 'undefined' ? window.telVentaActual : null);
                     if (!telCliente || !clientes[telCliente]) {
                         let nombrePantalla = typeof window.nombreVentaActual !== 'undefined' ? window.nombreVentaActual : '';
                         let clienteRescatado = Object.values(clientes).find(cl => cl.nom === nombrePantalla);
-                        if (clienteRescatado) { telCliente = clienteRescatado.tel || clienteRescatado.id; } 
-                        else { alert("⚠️ Selecciona un cliente de la lista."); return; }
+                        if (clienteRescatado) {
+                            telCliente = clienteRescatado.tel || clienteRescatado.id;
+                        } else {
+                            alert("⚠️ Selecciona un cliente de la lista.");
+                            return;
+                        }
                     }
 
                     let c = clientes[telCliente];
                     let montoDeuda = parseFloat(p.montoAplicado) || 0;
-                    
-                    if((c.saldo + montoDeuda) > (c.limite || 0) && (c.limite || 0) > 0) { 
-                        if(!confirm(`⚠️ El cliente ${c.nom} superará su límite. ¿Autorizar?`)) return; 
-                    }
-                    
-                    c.saldo = (parseFloat(c.saldo) || 0) + montoDeuda;
-                    if (typeof sucursalActual !== 'undefined') c.sucursal_ultima_compra = sucursalActual;
 
+                    if ((c.saldo + montoDeuda) > (c.limite || 0) && (c.limite || 0) > 0) {
+                        if (!confirm(`⚠️ El cliente ${c.nom} superará su límite. ¿Autorizar?`)) return;
+                    }
+
+                    c.saldo = parseFloat(((parseFloat(c.saldo) || 0) + montoDeuda).toFixed(2));
+                    if (suc) c.sucursal_ultima_compra = suc;
                     if (!c.historial) c.historial = [];
-                    let fechaHoy = (typeof getFechaLocal === 'function') ? getFechaLocal() : new Date().toISOString().split('T')[0];
-                    let horaActual = new Date().toLocaleTimeString();
-                    
-                    let nuevoHistorialCargo = { detalle: "Ticket #" + idVentaNueva, fecha: fechaHoy, hora: horaActual, id_venta: idVentaNueva, monto: montoDeuda, tipo: "Cargo" };
-                    c.historial.push(nuevoHistorialCargo);
 
-                    if (typeof pb !== 'undefined' && navigator.onLine) {
-                        try {
-                            let provNube = await pb.collection('clientes').getFirstListItem(`doc_id="${telCliente}"`, { requestKey: null });
-                            provNube.data.saldo = parseFloat(((parseFloat(provNube.data.saldo) || 0) + montoDeuda).toFixed(2));
-                            if (!Array.isArray(provNube.data.historial)) provNube.data.historial = [];
-                            provNube.data.historial.push(nuevoHistorialCargo);
-                            await pb.collection('clientes').update(provNube.id, provNube, { requestKey: null });
-                            
-                            c.saldo = provNube.data.saldo;
-                            c.historial = provNube.data.historial;
-                            try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch(e){}
-                        } catch(e) {}
-                    }
+                    let nuevoHistorialCargo = {
+                        detalle: "Ticket #" + idVentaNueva,
+                        fecha: hoy,
+                        hora: horaVenta,
+                        id_venta: idVentaNueva,
+                        monto: montoDeuda,
+                        tipo: "Cargo"
+                    };
+                    c.historial.push(nuevoHistorialCargo);
+                    creditosParaSincronizar.push({ telCliente, montoDeuda, nuevoHistorialCargo, refCliente: c });
                     nombresClientes.push(c.nom);
                 }
             }
         }
 
+        window.ultimoEnterVenta = Date.now();
+
         let totalPagado = Math.max(sumaEntregada, valRecibido, (tot + (parseFloat(cambioFinal) || 0)));
         if (totalPagado < tot) totalPagado = tot + (parseFloat(cambioFinal) || 0);
-        let cambioReal = totalPagado - tot; if (cambioReal < 0) cambioReal = 0;
+        let cambioReal = totalPagado - tot;
+        if (cambioReal < 0) cambioReal = 0;
 
-        let clienteGlobal = (typeof window.nombreVentaActual !== 'undefined' && window.nombreVentaActual !== "") ? window.nombreVentaActual : "Público General";
-        let nomClienteTicket = nombresClientes.length > 0 ? nombresClientes.join(', ') : clienteGlobal;
-        let metodosStr = (pagosActuales.length > 0) ? pagosActuales.map(p => p.metodo).join(' + ') : 'Efectivo';
-
-        let hoy = (typeof getFechaLocal === 'function') ? getFechaLocal() : new Date().toISOString().split('T')[0];
-        let horaVenta = new Date().toLocaleTimeString();
-        let itemsTicketHtml = ''; 
-        let detallesParaGuardar = [];
-        let sumaTotalCobrada = 0;
-        let promosParaActualizar = {};
-
-        let suc = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
-        let usr = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
+        const clienteGlobal = (typeof window.nombreVentaActual !== 'undefined' && window.nombreVentaActual !== "")
+            ? window.nombreVentaActual
+            : "Público General";
+        const nomClienteTicket = nombresClientes.length > 0 ? nombresClientes.join(', ') : clienteGlobal;
+        const metodosStr = (copiaPagos.length > 0) ? copiaPagos.map(p => p.metodo).join(' + ') : 'Efectivo';
         const esOfflineVenta = !navigator.onLine;
 
-        for (let x of carV) { 
-            let pOriginal = inv[x.cod] || {}; 
+        let itemsTicketHtml = '';
+        let detallesParaGuardar = [];
+        let promosParaActualizar = {};
+        const productosModificadosMap = new Map();
+        const descuentosAcumuladosNube = new Map();
+        const loteKardexLocal = [];
+        const copiaCarrito = [...carV];
+
+        // 2️⃣ PROCESAR CARRITO EN MEMORIA
+        for (let x of copiaCarrito) {
+            let pOriginal = inv[x.cod] || {};
             let codMaestro = x.maestro_cod || (pOriginal.grupo && inv[pOriginal.grupo] ? pOriginal.grupo : x.cod);
             let pMaestro = inv[codMaestro] || pOriginal;
             let cantVendida = parseFloat(x.can) || 1;
@@ -4978,13 +4992,13 @@ window.confirmarVenta = async function(cambioFinal = 0) {
             }
 
             const ahoraMovMs = Date.now();
+            const mesHoy = hoy.slice(0, 7);
+
             for (let itemA of itemsParaDescontar) {
                 let pLoc = inv[itemA.cod];
                 if (pLoc) {
                     if (!pLoc.stock || typeof pLoc.stock !== 'object') pLoc.stock = {};
                     pLoc.stock[suc] = parseFloat(((parseFloat(pLoc.stock[suc]) || 0) - itemA.can).toFixed(3));
-                    pLoc.updatedAt = Date.now();
-                    let mesHoy = hoy.slice(0, 7); 
                     if (pLoc.mes_registro !== mesHoy) {
                         pLoc.ventas_mes_anterior = parseFloat(pLoc.ventas_mes_actual) || 0;
                         pLoc.ventas_mes_actual = 0;
@@ -4992,26 +5006,30 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                     }
                     pLoc.ventas_mes_actual = (parseFloat(pLoc.ventas_mes_actual) || 0) + parseFloat(itemA.can);
                     pLoc.updatedAt = ahoraMovMs;
-                    pLoc.sync_pendiente = true; 
+                    pLoc.sync_pendiente = true;
 
-                    // 💾 Blindaje en disco local (IndexedDB) para que no lo pise ninguna descarga
-                    if (window.dbLocal && dbLocal.productos) {
-                        await dbLocal.productos.put(pLoc).catch(() => {});
-                    }
+                    productosModificadosMap.set(String(itemA.cod), pLoc);
+                }
+                if (itemA.cod) {
+                    descuentosAcumuladosNube.set(
+                        String(itemA.cod),
+                        (descuentosAcumuladosNube.get(String(itemA.cod)) || 0) + (parseFloat(itemA.can) || 0)
+                    );
                 }
             }
-            try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch(e) {}
-            
+
             let stockDespues = obtenerStockRealSucursal(pMaestro, suc);
             if (stockDespues === stockAntes && pOriginal.tipo !== 'kit') {
                 stockDespues = parseFloat((stockAntes - cantVendida).toFixed(3));
             }
 
-            let minM = parseFloat(pMaestro.md) || 10; 
+            let minM = parseFloat(pMaestro.md) || 10;
             let minM2 = parseFloat(pMaestro.md2) || 0;
             let precioVentaNormal = parseFloat(pMaestro.pv) || 0;
-            if (pMaestro.pre_sucursales && pMaestro.pre_sucursales[suc] !== undefined) precioVentaNormal = parseFloat(pMaestro.pre_sucursales[suc]);
-            
+            if (pMaestro.pre_sucursales && pMaestro.pre_sucursales[suc] !== undefined) {
+                precioVentaNormal = parseFloat(pMaestro.pre_sucursales[suc]);
+            }
+
             let precioMayoreo1 = parseFloat(pMaestro.pm) || precioVentaNormal;
             let precioMayoreo2 = parseFloat(pMaestro.pm2) || precioMayoreo1;
             let subtotalNormal = cantVendida * precioVentaNormal;
@@ -5020,67 +5038,68 @@ window.confirmarVenta = async function(cambioFinal = 0) {
             if (x.subtotalCalculado !== undefined) {
                 s = parseFloat(x.subtotalCalculado);
             } else if (typeof forceWholesale !== 'undefined' && forceWholesale) {
-                if (minM2 > 0 && cantVendida >= minM2) {
-                    s = cantVendida * precioMayoreo2;
-                } else if (cantVendida >= minM) {
-                    s = cantVendida * precioMayoreo1;
-                }
+                if (minM2 > 0 && cantVendida >= minM2) s = cantVendida * precioMayoreo2;
+                else if (cantVendida >= minM) s = cantVendida * precioMayoreo1;
             }
 
-            if (x.esGranelMontoExacto !== undefined) { s = parseFloat(x.esGranelMontoExacto); } 
-            else if (x.precioManual !== undefined) { s = cantVendida * x.precioManual; }
-            
+            if (x.esGranelMontoExacto !== undefined) s = parseFloat(x.esGranelMontoExacto);
+            else if (x.precioManual !== undefined) s = cantVendida * x.precioManual;
+
             let promoActiva = null;
-            if(typeof promociones !== 'undefined' && Array.isArray(promociones)) {
-                promoActiva = promociones.find(pr => pr && (pr.cod === x.cod || pr.cod === codMaestro) && (!pr.sucursal || pr.sucursal === 'Todas' || pr.sucursal === suc) && pr.fecha_ini <= hoy && (!pr.fecha_fin || pr.fecha_fin >= hoy) && (pr.limite === 0 || (pr.usadas||0) < pr.limite));
+            if (typeof promociones !== 'undefined' && Array.isArray(promociones)) {
+                promoActiva = promociones.find(pr =>
+                    pr && (pr.cod === x.cod || pr.cod === codMaestro) &&
+                    (!pr.sucursal || pr.sucursal === 'Todas' || pr.sucursal === suc) &&
+                    pr.fecha_ini <= hoy && (!pr.fecha_fin || pr.fecha_fin >= hoy) &&
+                    (pr.limite === 0 || (pr.usadas || 0) < pr.limite)
+                );
             }
 
             if (promoActiva) {
-                console.log("🎯 Promoción detectada:", promoActiva.cod);
                 let cantidadUsada = 0;
-                
                 if (promoActiva.tipo === 'desc') {
-                    let cantA = cantVendida; 
-                    if((promoActiva.limite||0) > 0) { 
-                        let disp = promoActiva.limite - (promoActiva.usadas||0); 
-                        if(cantA > disp) cantA = disp; 
-                    } 
+                    let cantA = cantVendida;
+                    if ((promoActiva.limite || 0) > 0) {
+                        let disp = promoActiva.limite - (promoActiva.usadas || 0);
+                        if (cantA > disp) cantA = disp;
+                    }
                     cantidadUsada = cantA;
                 } else if (promoActiva.tipo === 'nxm') {
-                    let nVal = promoActiva.n || 1; 
-                    let grupos = Math.floor(cantVendida / nVal); 
-                    cantidadUsada = grupos;
+                    let nVal = promoActiva.n || 1;
+                    cantidadUsada = Math.floor(cantVendida / nVal);
                 }
 
                 if (cantidadUsada > 0) {
                     let idPromoUnico = promoActiva.doc_id || promoActiva.id || promoActiva.cod;
-                    
                     if (!promosParaActualizar[idPromoUnico]) {
                         promosParaActualizar[idPromoUnico] = { promo: promoActiva, usosNuevos: 0 };
                     }
                     promosParaActualizar[idPromoUnico].usosNuevos += cantidadUsada;
-                    promoActiva.usadas = (promoActiva.usadas || 0) + cantidadUsada; 
+                    promoActiva.usadas = (promoActiva.usadas || 0) + cantidadUsada;
                 }
             }
 
             let subCobrado = s;
-            sumaTotalCobrada += subCobrado;
-            let printName = (x.nom || 'Producto').substring(0,15); 
+            let printName = (x.nom || 'Producto').substring(0, 15);
             itemsTicketHtml += `<tr><td>${cantVendida}</td><td>${printName}</td><td style="text-align:right">$${subtotalNormal.toFixed(2)}</td></tr>`;
 
             let diferencia = subtotalNormal - subCobrado;
             if (diferencia > 0.01) {
-                itemsTicketHtml += `<tr>
-                    <td></td>
-                    <td style="text-align: right; font-size: 11px; color: #333;">↳ Precio Manual:</td>
-                    <td style="text-align: right; font-size: 11px; color: #333;">-$${diferencia.toFixed(2)}</td>
-                </tr>`;
+                itemsTicketHtml += `<tr><td></td><td style="text-align:right;font-size:11px;color:#333;">↳ Precio Manual:</td><td style="text-align:right;font-size:11px;color:#333;">-$${diferencia.toFixed(2)}</td></tr>`;
             }
+
             let costoUnitario = parseFloat(pMaestro.cos || pOriginal.cos || pMaestro.pc || pOriginal.pc || 0);
-            detallesParaGuardar.push({ cod: x.cod, nom: x.nom || 'Producto', can: cantVendida, subtotal: subCobrado, pv: precioVentaNormal, costo: costoUnitario, dep: pOriginal.dep || "General" });
-            
-            // 📋 REGISTRO EN KÁRDEX (Indexado para búsqueda offline + cola de subida + recálculo)
-            const idKardexVenta = `${ahoraMovMs}_${Math.floor(Math.random() * 1000)}`;
+            detallesParaGuardar.push({
+                cod: x.cod,
+                nom: x.nom || 'Producto',
+                can: cantVendida,
+                subtotal: subCobrado,
+                pv: precioVentaNormal,
+                costo: costoUnitario,
+                dep: pOriginal.dep || "General"
+            });
+
+            const idKardexVenta = `${ahoraMovMs}_${Math.floor(Math.random() * 100000)}`;
             let regKardex = {
                 id: idKardexVenta,
                 doc_id: idKardexVenta,
@@ -5109,219 +5128,255 @@ window.confirmarVenta = async function(cambioFinal = 0) {
 
             if (Array.isArray(window.historialKardex)) window.historialKardex.unshift(regKardex);
             if (Array.isArray(window.kardex)) window.kardex.unshift(regKardex);
-            if (window.dbLocal && dbLocal.kardex) {
-                await dbLocal.kardex.put(regKardex).catch(() => {});
-            }
-            window.kardexIndexado = null;
+            loteKardexLocal.push(regKardex);
+        }
 
-            if (typeof pb !== 'undefined' && navigator.onLine) {
-                const { sync_pendiente, _ts, _txt, _suc, ...kardexLimpio } = regKardex;
-                let paqueteKardex = {
-                    negocio_id: miNegocioId,
-                    doc_id: idKardexVenta,
-                    stock_antes: stockAntes,
-                    stock_despues: stockDespues,
-                    data: kardexLimpio
-                };
-                pb.collection('kardex').create(paqueteKardex, { requestKey: null })
-                .then(async () => {
-                    regKardex.sync_pendiente = false;
-                    if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(regKardex).catch(() => {});
-                })
-                .catch(e => {
-                    console.warn("⚠️ Kardex guardado offline, pendiente de subir:", e);
-                });
-            }
+        window.kardexIndexado = null;
 
-            // 🚀 SUBIDA INMEDIATA DE INVENTARIO A LA NUBE (PROTECCIÓN MULTICAJA)
-            for (let itemA of itemsParaDescontar) {
-                if (typeof pb !== 'undefined' && navigator.onLine && itemA.cod) { 
-                    (async () => {
-                        try {
-                            const codEsc = String(itemA.cod).replace(/"/g, '\\"');
-                            const filtroInv = miNegocioId
-                                ? `negocio_id = "${miNegocioId}" && doc_id = "${codEsc}"`
-                                : `doc_id = "${codEsc}"`;
+        // 3️⃣ PINTAR TICKET Y CERRAR MODAL DE INMEDIATO
+        const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.innerText = val; };
+        setTxt('ticket_fecha', new Date().toLocaleString() + " - " + suc + "\nCliente: " + nomClienteTicket);
+        const elItems = document.getElementById('ticket_items');
+        if (elItems) elItems.innerHTML = itemsTicketHtml;
+        setTxt('ticket_total', tot.toFixed(2));
+        setTxt('ticket_metodo', metodosStr);
+        setTxt('ticket_pagado', totalPagado.toFixed(2));
+        setTxt('ticket_cambio', cambioReal.toFixed(2));
+        setTxt('ticket_cajero', usr);
 
-                            let pNube = await pb.collection('inventario').getFirstListItem(filtroInv, { requestKey: null }).catch(() => null);
-                            
-                            if (pNube) {
-                                if (!pNube.data) pNube.data = {};
-                                if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
-                                
-                                pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) - parseFloat(itemA.can)).toFixed(3));
-                                pNube.data.updatedAt = Date.now();
-                                
-                                let dataInvLimpia = typeof limpiarProductoParaNube === 'function'
-                                    ? limpiarProductoParaNube(pNube.data)
-                                    : pNube.data;
-
-                                await pb.collection('inventario').update(pNube.id, { data: dataInvLimpia }, { requestKey: null });
-                                
-                                let pLoc = inv[itemA.cod];
-                                if (pLoc) {
-                                    pLoc.stock[suc] = pNube.data.stock[suc];
-                                    pLoc.pb_id = pNube.id;
-                                    pLoc.sync_pendiente = false;
-                                    if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
-                                    try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch(e){}
-                                }
-                            } else {
-                                let pLoc = inv[itemA.cod];
-                                if (pLoc) {
-                                    const { pb_id, sync_pendiente, ...restoLoc } = pLoc;
-                                    let dataCreacion = typeof limpiarProductoParaNube === 'function'
-                                        ? limpiarProductoParaNube(restoLoc)
-                                        : restoLoc;
-                                    let creado = await pb.collection('inventario').create({
-                                        doc_id: String(itemA.cod),
-                                        data: dataCreacion,
-                                        negocio_id: miNegocioId
-                                    }, { requestKey: null });
-                                    pLoc.pb_id = creado.id;
-                                    pLoc.sync_pendiente = false;
-                                    if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
-                                    try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch(e){}
-                                }
-                            }
-                        } catch(e) {
-                            console.warn("⚠️ Stock guardado offline, pendiente de subir:", e);
-                        }
-                    })();
-                }
-            }
-        } 
-
-        // --- ACTUALIZAR VISUALMENTE EL TICKET ---
-        let elFecha = document.getElementById('ticket_fecha');
-        if (elFecha) elFecha.innerText = new Date().toLocaleString() + " - " + suc + "\nCliente: " + nomClienteTicket;
-        
-        let elItems = document.getElementById('ticket_items');
-        if (elItems) elItems.innerHTML = itemsTicketHtml; 
-        
-        let elTotal = document.getElementById('ticket_total');
-        if (elTotal) elTotal.innerText = tot.toFixed(2); 
-        
-        let elMetodo = document.getElementById('ticket_metodo');
-        if (elMetodo) elMetodo.innerText = metodosStr; 
-        
-        let elPagado = document.getElementById('ticket_pagado');
-        if (elPagado) elPagado.innerText = totalPagado.toFixed(2);
-
-        let elCambio = document.getElementById('ticket_cambio');
-        if (elCambio) elCambio.innerText = cambioReal.toFixed(2); 
-        
-        let elCajero = document.getElementById('ticket_cajero');
-        if (elCajero) elCajero.innerText = usr;
-        
         let efectivoRealACaja = 0;
         let idSesionTurno = (window.sesionCajaActual && window.sesionCajaActual.id) ? window.sesionCajaActual.id : null;
-        if (pagosActuales.length > 0) {
-            pagosActuales.forEach(p => { if ((p.metodo || "").toLowerCase().includes('efectivo')) efectivoRealACaja += parseFloat(p.montoAplicado) || 0; });
-        } else if (metodosStr.toLowerCase().includes('efectivo')) { efectivoRealACaja = tot; }
+        if (copiaPagos.length > 0) {
+            copiaPagos.forEach(p => {
+                if ((p.metodo || "").toLowerCase().includes('efectivo')) {
+                    efectivoRealACaja += parseFloat(p.montoAplicado) || 0;
+                }
+            });
+        } else if (metodosStr.toLowerCase().includes('efectivo')) {
+            efectivoRealACaja = tot;
+        }
 
-        if (efectivoRealACaja > 0 && typeof window.actualizarAcumuladorSesion === 'function') window.actualizarAcumuladorSesion('venta_efectivo', efectivoRealACaja);
+        if (efectivoRealACaja > 0 && typeof window.actualizarAcumuladorSesion === 'function') {
+            window.actualizarAcumuladorSesion('venta_efectivo', efectivoRealACaja);
+        }
 
-        // 🚀 FOTOGRAFÍA DE LA VENTA
-        let nuevaVenta = { 
-            id: idVentaNueva, 
-            doc_id: String(idVentaNueva), 
+        const nuevaVenta = {
+            id: idVentaNueva,
+            doc_id: String(idVentaNueva),
             id_sesion_caja: idSesionTurno,
-            fecha: hoy, 
-            hora: horaVenta, 
-            cajero: usr, 
-            sucursal: suc, 
-            total: tot, 
+            fecha: hoy,
+            hora: horaVenta,
+            cajero: usr,
+            sucursal: suc,
+            total: tot,
             nom: nomClienteTicket,
-            metodo: metodosStr, 
-            pagos: JSON.parse(JSON.stringify(pagosActuales)),
-            recibido: totalPagado, 
-            cambio: cambioReal,    
-            items: carV.map(x => x.nom || '').join(','), 
-            detalles: JSON.parse(JSON.stringify(detallesParaGuardar)),
+            metodo: metodosStr,
+            pagos: copiaPagos,
+            recibido: totalPagado,
+            cambio: cambioReal,
+            items: copiaCarrito.map(x => x.nom || '').join(','),
+            detalles: detallesParaGuardar,
             anulada: false,
             updatedAt: Date.now(),
-            sync_pendiente: true 
+            sync_pendiente: true
         };
 
-        window.ventas = window.ventas || []; window.ventas.push(nuevaVenta);
-        if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(nuevaVenta).catch(e => console.error(e));
+        window.ventas = window.ventas || [];
+        window.ventas.push(nuevaVenta);
 
-        // 🚀 GUARDADO EN NUBE POCKETBASE
-        if (typeof pb !== 'undefined' && navigator.onLine) {
-            const { sync_pendiente, pb_record_id, ...ventaLimpia } = nuevaVenta;
-            let ventaNube = { 
-                negocio_id: miNegocioId,
-                doc_id: String(idVentaNueva), 
-                data: ventaLimpia 
+        carV = [];
+        nombreVentaActual = "";
+        window.historialVentaActual = [];
+        if (typeof forceWholesale !== 'undefined') forceWholesale = false;
+        if (typeof pagosCobro !== 'undefined') pagosCobro.length = 0;
+        window.pagosCobro = [];
+        if (typeof restanteCobro !== 'undefined') restanteCobro = 0;
+        window.restanteCobro = 0;
+
+        const modalCobro = document.getElementById('modalCobro');
+        if (modalCobro) modalCobro.style.display = 'none';
+        const modalTicket = document.getElementById('modalTicket');
+        if (modalTicket) modalTicket.style.display = 'block';
+
+        setTimeout(() => {
+            if (typeof window.renderV === "function") window.renderV();
+            if (typeof window.renderClientes === "function") window.renderClientes();
+        }, 30);
+
+        // 4️⃣ ASEGURAR EN DISCO LOCAL (INDEXEDDB) EN UN SOLO LOTE RÁPIDO
+        try {
+            if (window.dbLocal) {
+                const promesasDisco = [];
+                if (dbLocal.ventas) promesasDisco.push(dbLocal.ventas.put(nuevaVenta).catch(() => {}));
+                if (dbLocal.productos && productosModificadosMap.size > 0) {
+                    promesasDisco.push(dbLocal.productos.bulkPut(Array.from(productosModificadosMap.values())).catch(() => {}));
+                }
+                if (dbLocal.kardex && loteKardexLocal.length > 0) {
+                    promesasDisco.push(dbLocal.kardex.bulkPut(loteKardexLocal).catch(() => {}));
+                }
+                await Promise.race([
+                    Promise.all(promesasDisco),
+                    new Promise(res => setTimeout(res, 300))
+                ]);
+            }
+        } catch (e) {
+            console.warn("⚠️ Error guardando lote local:", e);
+        }
+
+        // 5️⃣ SUBIDA A POCKETBASE Y RESPALDO LOCALSTORAGE EN SEGUNDO PLANO
+        setTimeout(async () => {
+            const guardarRespaldoLS = () => {
+                try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (e) {}
+                try {
+                    if (creditosParaSincronizar.length > 0) {
+                        localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes));
+                    }
+                    if (Object.keys(promosParaActualizar).length > 0) {
+                        localStorage.setItem("pos_promociones_v1", JSON.stringify(promociones));
+                    }
+                } catch (e) {}
             };
-            
-            pb.collection("ventas").create(ventaNube, { requestKey: null })
-            .then(async (respPB) => {
+            if (typeof requestIdleCallback === 'function') requestIdleCallback(guardarRespaldoLS, { timeout: 2500 });
+            else setTimeout(guardarRespaldoLS, 500);
+
+            if (typeof pb === 'undefined' || !navigator.onLine) return;
+
+            try {
+                const { sync_pendiente, pb_record_id, ...ventaLimpia } = nuevaVenta;
+                const respPB = await pb.collection("ventas").create({
+                    negocio_id: miNegocioId,
+                    doc_id: String(idVentaNueva),
+                    data: ventaLimpia
+                }, { requestKey: null });
+
                 console.log("✅ Venta subida con éxito a PocketBase:", respPB.id);
                 nuevaVenta.pb_record_id = respPB.id;
                 nuevaVenta.sync_pendiente = false;
-                if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(nuevaVenta);
-            })
-            .catch((errPB) => {
-                console.error("❌ ERROR EXACTO EN VENTA NUBE:", JSON.stringify(errPB.data, null, 2));
-            });
-        }
-        
-        // 🚀 SUBIR CONTADORES DE PROMOCIÓN A POCKETBASE
-        if (Object.keys(promosParaActualizar).length > 0) {
-            try { localStorage.setItem("pos_promociones_v1", JSON.stringify(promociones)); } catch(e){}
-            
-            if (typeof pb !== 'undefined' && navigator.onLine) {
-                Object.values(promosParaActualizar).forEach(async (pTracking) => {
-                    try {
-                        let filtroNegocio = miNegocioId ? `negocio_id="${miNegocioId}"` : "";
-                        let todasLasPromos = await pb.collection('promociones').getFullList({ 
-                            filter: filtroNegocio,
-                            requestKey: null 
-                        });
-                        
-                        let pNube = todasLasPromos.find(p => (p.data && String(p.data.cod) === String(pTracking.promo.cod)) || String(p.doc_id) === String(pTracking.promo.cod));
-                        
+                if (window.dbLocal && dbLocal.ventas) await dbLocal.ventas.put(nuevaVenta).catch(() => {});
+            } catch (errPB) {
+                console.error("❌ ERROR EXACTO EN VENTA NUBE:", errPB && errPB.data ? errPB.data : errPB);
+            }
+
+            for (const cred of creditosParaSincronizar) {
+                try {
+                    let provNube = await pb.collection('clientes').getFirstListItem(`doc_id="${cred.telCliente}"`, { requestKey: null });
+                    provNube.data.saldo = parseFloat(((parseFloat(provNube.data.saldo) || 0) + cred.montoDeuda).toFixed(2));
+                    if (!Array.isArray(provNube.data.historial)) provNube.data.historial = [];
+                    provNube.data.historial.push(cred.nuevoHistorialCargo);
+                    await pb.collection('clientes').update(provNube.id, provNube, { requestKey: null });
+                    cred.refCliente.saldo = provNube.data.saldo;
+                    cred.refCliente.historial = provNube.data.historial;
+                    try { localStorage.setItem("pos_clientes_v1", JSON.stringify(clientes)); } catch (e) {}
+                } catch (e) {}
+            }
+
+            for (const regK of loteKardexLocal) {
+                try {
+                    const { sync_pendiente, _ts, _txt, _suc, ...kardexLimpio } = regK;
+                    await pb.collection('kardex').create({
+                        negocio_id: miNegocioId,
+                        doc_id: regK.doc_id,
+                        stock_antes: regK.stock_antes,
+                        stock_despues: regK.stock_despues,
+                        data: kardexLimpio
+                    }, { requestKey: null });
+                    regK.sync_pendiente = false;
+                    if (window.dbLocal && dbLocal.kardex) await dbLocal.kardex.put(regK).catch(() => {});
+                } catch (e) {
+                    console.warn("⚠️ Kardex pendiente offline:", e);
+                }
+            }
+
+            for (const [codItem, cantTotalDescontar] of descuentosAcumuladosNube.entries()) {
+                try {
+                    let pLoc = inv[codItem];
+                    let pNube = null;
+
+                    if (pLoc && pLoc.pb_id) {
+                        pNube = await pb.collection('inventario').getOne(pLoc.pb_id, { requestKey: null }).catch(() => null);
+                    }
+                    if (!pNube) {
+                        const codEsc = String(codItem).replace(/"/g, '\\"');
+                        const filtroInv = miNegocioId
+                            ? `negocio_id = "${miNegocioId}" && doc_id = "${codEsc}"`
+                            : `doc_id = "${codEsc}"`;
+                        pNube = await pb.collection('inventario').getFirstListItem(filtroInv, { requestKey: null }).catch(() => null);
+                    }
+
+                    if (pNube) {
+                        if (!pNube.data) pNube.data = {};
+                        if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
+
+                        pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) - cantTotalDescontar).toFixed(3));
+                        pNube.data.updatedAt = Date.now();
+
+                        let dataInvLimpia = typeof limpiarProductoParaNube === 'function'
+                            ? limpiarProductoParaNube(pNube.data)
+                            : pNube.data;
+
+                        await pb.collection('inventario').update(pNube.id, { data: dataInvLimpia }, { requestKey: null });
+
+                        if (pLoc) {
+                            pLoc.stock[suc] = pNube.data.stock[suc];
+                            pLoc.pb_id = pNube.id;
+                            pLoc.sync_pendiente = false;
+                            if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
+                        }
+                    } else if (pLoc) {
+                        const { pb_id, sync_pendiente, ...restoLoc } = pLoc;
+                        let dataCreacion = typeof limpiarProductoParaNube === 'function'
+                            ? limpiarProductoParaNube(restoLoc)
+                            : restoLoc;
+                        let creado = await pb.collection('inventario').create({
+                            doc_id: String(codItem),
+                            data: dataCreacion,
+                            negocio_id: miNegocioId
+                        }, { requestKey: null });
+                        pLoc.pb_id = creado.id;
+                        pLoc.sync_pendiente = false;
+                        if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
+                    }
+                } catch (e) {
+                    console.warn("⚠️ Stock pendiente offline:", e);
+                }
+            }
+
+            if (Object.keys(promosParaActualizar).length > 0) {
+                try {
+                    let filtroNegocio = miNegocioId ? `negocio_id="${miNegocioId}"` : "";
+                    let todasLasPromos = await pb.collection('promociones').getFullList({
+                        filter: filtroNegocio,
+                        requestKey: null
+                    });
+                    for (const pTracking of Object.values(promosParaActualizar)) {
+                        let pNube = todasLasPromos.find(p =>
+                            (p.data && String(p.data.cod) === String(pTracking.promo.cod)) ||
+                            String(p.doc_id) === String(pTracking.promo.cod)
+                        );
                         if (pNube) {
                             if (!pNube.data) pNube.data = {};
-                            let contadorNube = parseInt(pNube.data.usadas) || 0;
-                            
-                            pNube.data.usadas = contadorNube + pTracking.usosNuevos;
-                            
-                            await pb.collection('promociones').update(pNube.id, { 
-                                data: pNube.data, 
-                                negocio_id: miNegocioId 
+                            pNube.data.usadas = (parseInt(pNube.data.usadas) || 0) + pTracking.usosNuevos;
+                            await pb.collection('promociones').update(pNube.id, {
+                                data: pNube.data,
+                                negocio_id: miNegocioId
                             }, { requestKey: null });
-                            
-                            console.log(`✅ Promoción '${pTracking.promo.cod}' actualizada en la nube: ${pNube.data.usadas} usos.`);
                         }
-                    } catch(e) {
-                        console.error("⚠️ Falló actualización de promoción en nube:", e);
                     }
-                });
+                } catch (e) {
+                    console.warn("⚠️ Falló actualización de promoción en nube:", e);
+                }
             }
-        }
+        }, 20);
 
-        carV = []; nombreVentaActual = ""; 
-        window.historialVentaActual = [];
-        if (typeof forceWholesale !== 'undefined') forceWholesale = false; 
-        if (typeof pagosCobro !== 'undefined') pagosCobro.length = 0; window.pagosCobro = [];
-        if (typeof restanteCobro !== 'undefined') restanteCobro = 0; window.restanteCobro = 0;
-
-        let modalCobro = document.getElementById('modalCobro'); if (modalCobro) modalCobro.style.display = 'none'; 
-        let modalTicket = document.getElementById('modalTicket'); if (modalTicket) modalTicket.style.display = 'block';
-
-        setTimeout(() => {
-            if(typeof window.renderV === "function") window.renderV(); 
-            if(typeof window.renderClientes === "function") window.renderClientes();
-        }, 50); 
-        
-    } catch(err) { 
-        console.error("Error en Venta:", err); 
+    } catch (err) {
+        console.error("Error en Venta:", err);
     } finally {
-        window.apagarMayoreo();
-        setTimeout(() => { window.ventaEnProceso = false; }, 1000); 
+        if (typeof window.apagarMayoreo === 'function') window.apagarMayoreo();
+        if (btnCobro) {
+            btnCobro.disabled = false;
+            btnCobro.innerText = txtBtnPrevio || 'AGREGAR PAGO (Enter)';
+        }
+        setTimeout(() => { window.ventaEnProceso = false; }, 350);
     }
 };
 
@@ -18438,237 +18493,7 @@ if (!window._listenerOnlineComprasInstalado) {
     });
 }
 
-// ============================================================================
-// 📅 RESUMEN POR DÍAS ANTERIORES (ESTILO DASHBOARD) + FIX VISOR NOCTURNO
-// ============================================================================
 
-window.normalizarFechaPOS = function(f) {
-    if (!f) return '';
-    const s = String(f).trim();
-    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
-    if (/^\d{2}\/\d{2}\/\d{4}/.test(s)) {
-        const [d, m, y] = s.split('/');
-        return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-    }
-    return s;
-};
-
-// ======================================================================
-// 📷 REAPERTURA AUTOMÁTICA DE CÁMARA EN VENTAS (MODO CONTINUO)
-// ======================================================================
-;(function habilitarCamaraContinuaVentas() {
-    window._camaraVentasContinuaActiva = true;
-    window._ultimoLecturaCamaraVentas = { cod: '', ts: 0 };
-    let reabriendoCamara = false;
-
-    function hayModalBloqueanteAbierto() {
-        const selectores = [
-            '#modalCobro', '#modal-cobro', '#modalPago', '#modal-pago',
-            '#modalCremeria', '#modal-cremeria', '#modalPeso', '#modal-peso',
-            '#modalVariantes', '#modal-variantes'
-        ];
-        return selectores.some(sel => {
-            const el = document.querySelector(sel);
-            if (!el) return false;
-            const st = window.getComputedStyle(el);
-            return st.display !== 'none' && st.visibility !== 'hidden';
-        });
-    }
-
-    function esperarYReabrirCamaraVentas(destinoInputId) {
-        if (!window._camaraVentasContinuaActiva || reabriendoCamara) return;
-        reabriendoCamara = true;
-
-        let intentos = 0;
-        const timer = setInterval(() => {
-            intentos++;
-            if (!window._camaraVentasContinuaActiva || intentos > 25) {
-                clearInterval(timer);
-                reabriendoCamara = false;
-                return;
-            }
-            if (hayModalBloqueanteAbierto()) return;
-
-            const instActiva = (typeof html5QrcodeScannerPrincipal !== 'undefined' && html5QrcodeScannerPrincipal)
-                || window.html5QrcodeScannerPrincipal;
-
-            if (!instActiva && typeof window.abrirEscanerCamara === 'function') {
-                clearInterval(timer);
-                reabriendoCamara = false;
-                window.abrirEscanerCamara(destinoInputId || 'v_cod');
-            }
-        }, 250);
-    }
-
-    function envolverCallbackEscaneo(inst, destinoInputId, argsOriginales) {
-        if (!Array.isArray(argsOriginales) || argsOriginales.length < 3) return argsOriginales;
-        const idxSuccess = typeof argsOriginales[2] === 'function'
-            ? 2
-            : (typeof argsOriginales[1] === 'function' ? 1 : -1);
-        if (idxSuccess === -1) return argsOriginales;
-
-        const fnOriginal = argsOriginales[idxSuccess];
-        if (fnOriginal._envueltaCamaraContinua) return argsOriginales;
-
-        const fnEnvuelta = function (decodedText, decodedResult) {
-            const codLimpio = String(decodedText || '').trim();
-            const ahora = Date.now();
-
-            // Evita doble lectura accidental del mismo código en menos de 1.4 segundos
-            if (
-                codLimpio === window._ultimoLecturaCamaraVentas.cod &&
-                (ahora - window._ultimoLecturaCamaraVentas.ts) < 1400
-            ) {
-                return;
-            }
-            window._ultimoLecturaCamaraVentas = { cod: codLimpio, ts: ahora };
-
-            const resultado = fnOriginal.apply(this, arguments);
-
-            if (window._camaraVentasContinuaActiva && destinoInputId === 'v_cod') {
-                setTimeout(() => esperarYReabrirCamaraVentas(destinoInputId), 600);
-            }
-            return resultado;
-        };
-        fnEnvuelta._envueltaCamaraContinua = true;
-
-        const copiaArgs = argsOriginales.slice();
-        copiaArgs[idxSuccess] = fnEnvuelta;
-        return copiaArgs;
-    }
-
-    // Intercepta abrirEscanerCamara para envolver la instancia de Html5Qrcode
-    if (typeof window.abrirEscanerCamara === 'function' && !window.abrirEscanerCamara._envueltaContinua) {
-        const abrirOriginal = window.abrirEscanerCamara;
-        window.abrirEscanerCamara = function (destinoInputId = 'v_cod') {
-            window._camaraVentasContinuaActiva = true;
-            window._destinoCamaraVentas = destinoInputId;
-
-            const ret = abrirOriginal.apply(this, arguments);
-
-            let intentos = 0;
-            const enganchar = setInterval(() => {
-                intentos++;
-                const inst = (typeof html5QrcodeScannerPrincipal !== 'undefined' && html5QrcodeScannerPrincipal)
-                    || window.html5QrcodeScannerPrincipal;
-
-                if (inst && typeof inst.start === 'function' && !inst._startEnvueltoVentas) {
-                    const startOrig = inst.start.bind(inst);
-                    inst.start = function () {
-                        const nuevosArgs = envolverCallbackEscaneo(inst, destinoInputId, Array.from(arguments));
-                        return startOrig.apply(inst, nuevosArgs);
-                    };
-                    inst._startEnvueltoVentas = true;
-                    clearInterval(enganchar);
-                } else if (intentos > 30) {
-                    clearInterval(enganchar);
-                }
-            }, 100);
-
-            return ret;
-        };
-        window.abrirEscanerCamara._envueltaContinua = true;
-    }
-
-    // Si el cajero presiona Cancelar / Cerrar en la cámara, detiene el bucle automático
-    if (typeof window.cerrarEscanerCamara === 'function' && !window.cerrarEscanerCamara._envueltaContinua) {
-        const cerrarOriginal = window.cerrarEscanerCamara;
-        window.cerrarEscanerCamara = function () {
-            window._camaraVentasContinuaActiva = false;
-            reabriendoCamara = false;
-            return cerrarOriginal.apply(this, arguments);
-        };
-        window.cerrarEscanerCamara._envueltaContinua = true;
-    }
-})();
-
-// ======================================================================
-// ✕ BOTÓN CERRAR EN MODAL DE COBRO (PARA CELULAR)
-// ======================================================================
-;(function agregarTachesitoModalCobro() {
-    function buscarModalCobro() {
-        const candidatos = Array.from(document.querySelectorAll('.modal-content, div, section, dialog'));
-        for (const el of candidatos) {
-            const st = window.getComputedStyle(el);
-            if (st.display === 'none' || st.visibility === 'hidden') continue;
-            const txt = el.textContent || '';
-            if (/MONTO A RECIBIR/i.test(txt) && /AGREGAR PAGO/i.test(txt)) {
-                const rect = el.getBoundingClientRect();
-                if (rect.width > 180 && rect.height > 180 && rect.width < window.innerWidth * 0.99) {
-                    return el;
-                }
-            }
-        }
-        return null;
-    }
-
-    function cerrarVentanaCobro(cajaModal) {
-        if (typeof window.cerrarModales === 'function') {
-            try {
-                window.cerrarModales();
-            } catch (e) {}
-        }
-
-        // Respaldo por si el contenedor sigue visible
-        let objetivo = cajaModal.closest('.modal') || cajaModal;
-        if (objetivo && window.getComputedStyle(objetivo).display !== 'none') {
-            objetivo.style.display = 'none';
-        }
-
-        const inputCod = document.getElementById('v_cod');
-        if (inputCod) setTimeout(() => inputCod.focus(), 100);
-    }
-
-    function asegurarBotonCerrar() {
-        const modal = buscarModalCobro();
-        if (!modal) return;
-
-        if (modal.querySelector('[data-btn-cerrar-cobro="1"]')) return;
-
-        const st = window.getComputedStyle(modal);
-        if (st.position === 'static') {
-            modal.style.position = 'relative';
-        }
-
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.setAttribute('data-btn-cerrar-cobro', '1');
-        btn.setAttribute('aria-label', 'Cerrar modal de cobro');
-        btn.textContent = '✕';
-        btn.style.cssText = [
-            'position:absolute',
-            'top:10px',
-            'right:10px',
-            'z-index:99999',
-            'width:36px',
-            'height:36px',
-            'border-radius:50%',
-            'border:none',
-            'background:rgba(15,23,42,0.78)',
-            'color:#ffffff',
-            'font-size:18px',
-            'font-weight:700',
-            'line-height:1',
-            'display:flex',
-            'align-items:center',
-            'justify-content:center',
-            'cursor:pointer',
-            'box-shadow:0 2px 8px rgba(0,0,0,0.25)'
-        ].join(';');
-
-        btn.addEventListener('click', (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            cerrarVentanaCobro(modal);
-        });
-
-        modal.appendChild(btn);
-    }
-
-    const obs = new MutationObserver(() => asegurarBotonCerrar());
-    obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
-    setTimeout(asegurarBotonCerrar, 300);
-})();
 
 
 
