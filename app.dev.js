@@ -3047,11 +3047,21 @@ function cambiarOrdenInv(columna) {
 // ⚡ INVENTARIO Y CATÁLOGO (REPARADO Y SIN BLOQUEOS)
 // ====================================================================
 
-function filtrarInventario(mantenerFoco = false, evento = null) {
+window.limiteTablaInv = 100;
+window.totalCoincidenciasInv = 0;
+window._ultimaFirmaFiltroInv = null;
+
+window.cargarMasInventario = function() {
+    window.limiteTablaInv = (window.limiteTablaInv || 100) + 50;
+    filtrarInventario(true, null, true);
+};
+
+function filtrarInventario(mantenerFoco = false, evento = null, inmediato = false) {
     if (evento && (evento.key === 'ArrowDown' || evento.key === 'ArrowUp' || evento.key === 'Enter')) return; 
 
     clearTimeout(timerFiltroInv);
-    timerFiltroInv = setTimeout(() => {
+
+    const ejecutarFiltro = () => {
         try {
             let elBuscar = document.getElementById('buscar_inv');
             let txt = elBuscar ? elBuscar.value.toLowerCase().trim() : '';
@@ -3065,6 +3075,14 @@ function filtrarInventario(mantenerFoco = false, evento = null) {
 
             let elAlerta = document.getElementById('filtro_alerta');
             let alertaFiltro = elAlerta ? elAlerta.value : '';
+
+            // Reinicia a 100 solo si cambia la búsqueda, algún filtro o la sucursal
+            let sucClave = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
+            let firmaActual = `${sucClave}||${txt}||${depFiltro}||${tipoFiltro}||${alertaFiltro}`;
+            if (!inmediato && firmaActual !== window._ultimaFirmaFiltroInv) {
+                window.limiteTablaInv = 100;
+                window._ultimaFirmaFiltroInv = firmaActual;
+            }
 
             if (!window.metricasVentasCache) window.metricasVentasCache = {};
             window.metricasInv = {}; 
@@ -3142,13 +3160,44 @@ function filtrarInventario(mantenerFoco = false, evento = null) {
                 return 0;
             });
             
-            currentInvKeys = coincidencias.slice(0, 100).map(c => c.id);
+            window.totalCoincidenciasInv = coincidencias.length;
+            let tope = window.limiteTablaInv || 100;
+            currentInvKeys = coincidencias.slice(0, tope).map(c => c.id);
             if (!mantenerFoco && !evento) focusInvIndex = currentInvKeys.length > 0 ? 0 : -1;
+
+            // Conservar posición del scroll al agregar +50 filas
+            let tbody = document.getElementById('i_lista');
+            let contenedorScroll = null;
+            let prevScrollTop = 0;
+            let prevWinY = window.scrollY;
+            if (inmediato && tbody) {
+                let el = tbody.parentElement;
+                while (el && el !== document.body) {
+                    let oy = window.getComputedStyle(el).overflowY;
+                    if (oy === 'auto' || oy === 'scroll') {
+                        contenedorScroll = el;
+                        prevScrollTop = el.scrollTop;
+                        break;
+                    }
+                    el = el.parentElement;
+                }
+            }
             
             renderTablaInventario();
+
+            if (inmediato) {
+                if (contenedorScroll) contenedorScroll.scrollTop = prevScrollTop;
+                window.scrollTo(window.scrollX, prevWinY);
+            }
             
         } catch(err) { console.error("Error en filtro:", err); }
-    }, 200);
+    };
+
+    if (inmediato) {
+        ejecutarFiltro();
+    } else {
+        timerFiltroInv = setTimeout(ejecutarFiltro, 200);
+    }
 }
 
 function renderTablaInventario() {
@@ -3210,8 +3259,20 @@ function renderTablaInventario() {
                 <td>
                     <button class="no-print" style="background:var(--info); color:white; border:none; padding:5px 10px; border-radius:5px; margin-right:5px; cursor:pointer;" onclick="abrirAjusteStock('${k}')">📦</button>
                     <button class="no-print" style="background:var(--p); color:white; border:none; padding:5px 10px; border-radius:5px; cursor:pointer;" onclick="abrirEditar('${k}')">✏️</button>
-                   
-                    
+                </td>
+            </tr>`;
+        }
+
+        let totalCoincidencias = window.totalCoincidenciasInv || totalKeys;
+        if (totalKeys > 0 && totalCoincidencias > totalKeys) {
+            let restantes = totalCoincidencias - totalKeys;
+            let siguienteLote = Math.min(50, restantes);
+            html += `<tr class="no-print">
+                <td colspan="8" style="text-align:center; padding:14px; background:#f8fafc; border-top:1px solid #e2e8f0;">
+                    <button type="button" onclick="cargarMasInventario()"
+                        style="background:#2563eb; color:#fff; border:none; border-radius:8px; padding:9px 22px; font-size:13px; font-weight:700; cursor:pointer; box-shadow:0 2px 6px rgba(37,99,235,0.25);">
+                        ➕ Cargar otros ${siguienteLote} productos (mostrando ${totalKeys.toLocaleString('es-MX')} de ${totalCoincidencias.toLocaleString('es-MX')})
+                    </button>
                 </td>
             </tr>`;
         }
@@ -3222,7 +3283,6 @@ function renderTablaInventario() {
         }
     } catch(err) { console.error("Error en render:", err); }
 }
-
 
 
 function getVirtualStock(p) { 
@@ -18393,218 +18453,226 @@ window.normalizarFechaPOS = function(f) {
     return s;
 };
 
-window.abrirResumenDiasAnteriores = async function(diasAtras = 15) {
-    let modal = document.getElementById('modalResumenDiasPOS');
-    if (!modal) {
-        modal = document.createElement('div');
-        modal.id = 'modalResumenDiasPOS';
-        modal.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.65);z-index:99999;display:flex;align-items:center;justify-content:center;padding:14px;';
-        document.body.appendChild(modal);
-    }
+// ======================================================================
+// 📷 REAPERTURA AUTOMÁTICA DE CÁMARA EN VENTAS (MODO CONTINUO)
+// ======================================================================
+;(function habilitarCamaraContinuaVentas() {
+    window._camaraVentasContinuaActiva = true;
+    window._ultimoLecturaCamaraVentas = { cod: '', ts: 0 };
+    let reabriendoCamara = false;
 
-    const sucActual = (typeof sucursalActual !== 'undefined' ? sucursalActual : '').replace(/📍/g, '').trim();
-
-    modal.innerHTML = `
-        <div style="background:#fff;border-radius:14px;width:100%;max-width:980px;max-height:90vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 45px rgba(0,0,0,0.25);">
-            <div style="padding:14px 18px;background:#1e3a8a;color:#fff;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                <div style="font-weight:700;font-size:16px;">📅 Resumen de Ventas por Día</div>
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <select id="res_dias_sucursal" style="padding:6px 10px;border-radius:8px;border:none;font-size:13px;">
-                        <option value="">Todas las sucursales</option>
-                    </select>
-                    <select id="res_dias_rango" style="padding:6px 10px;border-radius:8px;border:none;font-size:13px;">
-                        <option value="7" ${diasAtras == 7 ? 'selected' : ''}>Últimos 7 días</option>
-                        <option value="15" ${diasAtras == 15 ? 'selected' : ''}>Últimos 15 días</option>
-                        <option value="30" ${diasAtras == 30 ? 'selected' : ''}>Últimos 30 días</option>
-                        <option value="60" ${diasAtras == 60 ? 'selected' : ''}>Últimos 60 días</option>
-                    </select>
-                    <button onclick="document.getElementById('modalResumenDiasPOS').style.display='none'" style="background:#ef4444;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer;">✕</button>
-                </div>
-            </div>
-            <div id="res_dias_kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;padding:14px 18px;background:#f8fafc;border-bottom:1px solid #e2e8f0;"></div>
-            <div style="overflow-y:auto;padding:14px 18px;flex:1;">
-                <table style="width:100%;border-collapse:collapse;font-size:13px;">
-                    <thead>
-                        <tr style="background:#f1f5f9;color:#334155;text-align:left;">
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;">Fecha</th>
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:center;">Tickets</th>
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Efectivo</th>
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Tarjeta</th>
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Transf.</th>
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Crédito</th>
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:right;">Total Día</th>
-                            <th style="padding:10px 8px;border-bottom:2px solid #cbd5e1;text-align:center;">Detalle</th>
-                        </tr>
-                    </thead>
-                    <tbody id="res_dias_tbody">
-                        <tr><td colspan="8" style="padding:20px;text-align:center;color:#64748b;">⏳ Calculando resumen desde base local...</td></tr>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    `;
-    modal.style.display = 'flex';
-
-    // Cargar todas las ventas desde IndexedDB (y mezclar RAM por si hay recién cobradas)
-    const mapaUnico = new Map();
-    if (window.dbLocal?.ventas) {
-        const todasIDB = await dbLocal.ventas.toArray().catch(() => []);
-        todasIDB.forEach(v => { if (v) mapaUnico.set(String(v.doc_id || v.id), v); });
-    }
-    if (typeof ventas !== 'undefined' && Array.isArray(ventas)) {
-        ventas.forEach(v => { if (v) mapaUnico.set(String(v.doc_id || v.id), v); });
-    }
-    const listaTodas = Array.from(mapaUnico.values());
-
-    // Poblar selector de sucursales
-    const selSuc = document.getElementById('res_dias_sucursal');
-    const sucursalesSet = new Set();
-    listaTodas.forEach(v => {
-        const s = String(v.sucursal || '').replace(/📍/g, '').trim();
-        if (s) sucursalesSet.add(s);
-    });
-    sucursalesSet.forEach(s => {
-        const opt = document.createElement('option');
-        opt.value = s;
-        opt.textContent = s;
-        if (sucActual && s.toLowerCase() === sucActual.toLowerCase()) opt.selected = true;
-        selSuc.appendChild(opt);
-    });
-
-    const pintarTablaResumen = () => {
-        const sucFiltro = selSuc.value.trim().toLowerCase();
-        const maxDias = parseInt(document.getElementById('res_dias_rango').value, 10) || 15;
-
-        const hoyStr = typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().slice(0, 10);
-        const [yy, mm, dd] = hoyStr.split('-').map(Number);
-        const fechaLimite = new Date(yy, mm - 1, dd - (maxDias - 1));
-        const limiteStr = `${fechaLimite.getFullYear()}-${String(fechaLimite.getMonth() + 1).padStart(2, '0')}-${String(fechaLimite.getDate()).padStart(2, '0')}`;
-
-        const porDia = {};
-        let sumTotal = 0, sumEf = 0, sumTa = 0, sumTr = 0, sumCr = 0, sumTickets = 0;
-
-        listaTodas.forEach(v => {
-            if (!v || v.anulada) return;
-            const fechaV = window.normalizarFechaPOS(v.fecha);
-            if (!fechaV || fechaV < limiteStr) return;
-
-            const sucV = String(v.sucursal || '').replace(/📍/g, '').trim().toLowerCase();
-            if (sucFiltro && sucV !== sucFiltro) return;
-
-            if (!porDia[fechaV]) {
-                porDia[fechaV] = { fecha: fechaV, tickets: 0, efectivo: 0, tarjeta: 0, transferencia: 0, credito: 0, total: 0 };
-            }
-            const reg = porDia[fechaV];
-            const totV = parseFloat(v.total) || 0;
-            reg.tickets += 1;
-            reg.total += totV;
-            sumTickets += 1;
-            sumTotal += totV;
-
-            if (Array.isArray(v.pagos) && v.pagos.length > 0) {
-                v.pagos.forEach(p => {
-                    const m = String(p.metodo || '').toLowerCase();
-                    const amt = parseFloat(p.montoAplicado) || 0;
-                    if (m.includes('tarjeta')) { reg.tarjeta += amt; sumTa += amt; }
-                    else if (m.includes('transfer')) { reg.transferencia += amt; sumTr += amt; }
-                    else if (m.includes('crédito') || m.includes('credito')) { reg.credito += amt; sumCr += amt; }
-                    else { reg.efectivo += amt; sumEf += amt; }
-                });
-            } else {
-                const m = String(v.metodo || '').toLowerCase();
-                if (m.includes('tarjeta')) { reg.tarjeta += totV; sumTa += totV; }
-                else if (m.includes('transfer')) { reg.transferencia += totV; sumTr += totV; }
-                else if (m.includes('crédito') || m.includes('credito')) { reg.credito += totV; sumCr += totV; }
-                else { reg.efectivo += totV; sumEf += totV; }
-            }
+    function hayModalBloqueanteAbierto() {
+        const selectores = [
+            '#modalCobro', '#modal-cobro', '#modalPago', '#modal-pago',
+            '#modalCremeria', '#modal-cremeria', '#modalPeso', '#modal-peso',
+            '#modalVariantes', '#modal-variantes'
+        ];
+        return selectores.some(sel => {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden';
         });
+    }
 
-        const fmt = n => '$' + n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    function esperarYReabrirCamaraVentas(destinoInputId) {
+        if (!window._camaraVentasContinuaActiva || reabriendoCamara) return;
+        reabriendoCamara = true;
 
-        document.getElementById('res_dias_kpis').innerHTML = `
-            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
-                <div style="font-size:11px;color:#64748b;font-weight:600;">TOTAL PERIODO (${sumTickets} tickets)</div>
-                <div style="font-size:18px;font-weight:800;color:#0f172a;">${fmt(sumTotal)}</div>
-            </div>
-            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
-                <div style="font-size:11px;color:#16a34a;font-weight:600;">💵 EFECTIVO</div>
-                <div style="font-size:18px;font-weight:800;color:#15803d;">${fmt(sumEf)}</div>
-            </div>
-            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
-                <div style="font-size:11px;color:#2563eb;font-weight:600;">💳 TARJETA</div>
-                <div style="font-size:18px;font-weight:800;color:#1d4ed8;">${fmt(sumTa)}</div>
-            </div>
-            <div class="dash-card" style="background:#fff;padding:10px 14px;border-radius:10px;border:1px solid #e2e8f0;">
-                <div style="font-size:11px;color:#7c3aed;font-weight:600;">🏦 TRANSF. / CRÉDITO</div>
-                <div style="font-size:18px;font-weight:800;color:#6d28d9;">${fmt(sumTr + sumCr)}</div>
-            </div>
-        `;
+        let intentos = 0;
+        const timer = setInterval(() => {
+            intentos++;
+            if (!window._camaraVentasContinuaActiva || intentos > 25) {
+                clearInterval(timer);
+                reabriendoCamara = false;
+                return;
+            }
+            if (hayModalBloqueanteAbierto()) return;
 
-        const filas = Object.values(porDia).sort((a, b) => b.fecha.localeCompare(a.fecha));
-        const tbody = document.getElementById('res_dias_tbody');
+            const instActiva = (typeof html5QrcodeScannerPrincipal !== 'undefined' && html5QrcodeScannerPrincipal)
+                || window.html5QrcodeScannerPrincipal;
 
-        if (filas.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="8" style="padding:20px;text-align:center;color:#64748b;">Sin ventas registradas en este rango.</td></tr>`;
-            return;
+            if (!instActiva && typeof window.abrirEscanerCamara === 'function') {
+                clearInterval(timer);
+                reabriendoCamara = false;
+                window.abrirEscanerCamara(destinoInputId || 'v_cod');
+            }
+        }, 250);
+    }
+
+    function envolverCallbackEscaneo(inst, destinoInputId, argsOriginales) {
+        if (!Array.isArray(argsOriginales) || argsOriginales.length < 3) return argsOriginales;
+        const idxSuccess = typeof argsOriginales[2] === 'function'
+            ? 2
+            : (typeof argsOriginales[1] === 'function' ? 1 : -1);
+        if (idxSuccess === -1) return argsOriginales;
+
+        const fnOriginal = argsOriginales[idxSuccess];
+        if (fnOriginal._envueltaCamaraContinua) return argsOriginales;
+
+        const fnEnvuelta = function (decodedText, decodedResult) {
+            const codLimpio = String(decodedText || '').trim();
+            const ahora = Date.now();
+
+            // Evita doble lectura accidental del mismo código en menos de 1.4 segundos
+            if (
+                codLimpio === window._ultimoLecturaCamaraVentas.cod &&
+                (ahora - window._ultimoLecturaCamaraVentas.ts) < 1400
+            ) {
+                return;
+            }
+            window._ultimoLecturaCamaraVentas = { cod: codLimpio, ts: ahora };
+
+            const resultado = fnOriginal.apply(this, arguments);
+
+            if (window._camaraVentasContinuaActiva && destinoInputId === 'v_cod') {
+                setTimeout(() => esperarYReabrirCamaraVentas(destinoInputId), 600);
+            }
+            return resultado;
+        };
+        fnEnvuelta._envueltaCamaraContinua = true;
+
+        const copiaArgs = argsOriginales.slice();
+        copiaArgs[idxSuccess] = fnEnvuelta;
+        return copiaArgs;
+    }
+
+    // Intercepta abrirEscanerCamara para envolver la instancia de Html5Qrcode
+    if (typeof window.abrirEscanerCamara === 'function' && !window.abrirEscanerCamara._envueltaContinua) {
+        const abrirOriginal = window.abrirEscanerCamara;
+        window.abrirEscanerCamara = function (destinoInputId = 'v_cod') {
+            window._camaraVentasContinuaActiva = true;
+            window._destinoCamaraVentas = destinoInputId;
+
+            const ret = abrirOriginal.apply(this, arguments);
+
+            let intentos = 0;
+            const enganchar = setInterval(() => {
+                intentos++;
+                const inst = (typeof html5QrcodeScannerPrincipal !== 'undefined' && html5QrcodeScannerPrincipal)
+                    || window.html5QrcodeScannerPrincipal;
+
+                if (inst && typeof inst.start === 'function' && !inst._startEnvueltoVentas) {
+                    const startOrig = inst.start.bind(inst);
+                    inst.start = function () {
+                        const nuevosArgs = envolverCallbackEscaneo(inst, destinoInputId, Array.from(arguments));
+                        return startOrig.apply(inst, nuevosArgs);
+                    };
+                    inst._startEnvueltoVentas = true;
+                    clearInterval(enganchar);
+                } else if (intentos > 30) {
+                    clearInterval(enganchar);
+                }
+            }, 100);
+
+            return ret;
+        };
+        window.abrirEscanerCamara._envueltaContinua = true;
+    }
+
+    // Si el cajero presiona Cancelar / Cerrar en la cámara, detiene el bucle automático
+    if (typeof window.cerrarEscanerCamara === 'function' && !window.cerrarEscanerCamara._envueltaContinua) {
+        const cerrarOriginal = window.cerrarEscanerCamara;
+        window.cerrarEscanerCamara = function () {
+            window._camaraVentasContinuaActiva = false;
+            reabriendoCamara = false;
+            return cerrarOriginal.apply(this, arguments);
+        };
+        window.cerrarEscanerCamara._envueltaContinua = true;
+    }
+})();
+
+// ======================================================================
+// ✕ BOTÓN CERRAR EN MODAL DE COBRO (PARA CELULAR)
+// ======================================================================
+;(function agregarTachesitoModalCobro() {
+    function buscarModalCobro() {
+        const candidatos = Array.from(document.querySelectorAll('.modal-content, div, section, dialog'));
+        for (const el of candidatos) {
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') continue;
+            const txt = el.textContent || '';
+            if (/MONTO A RECIBIR/i.test(txt) && /AGREGAR PAGO/i.test(txt)) {
+                const rect = el.getBoundingClientRect();
+                if (rect.width > 180 && rect.height > 180 && rect.width < window.innerWidth * 0.99) {
+                    return el;
+                }
+            }
+        }
+        return null;
+    }
+
+    function cerrarVentanaCobro(cajaModal) {
+        if (typeof window.cerrarModales === 'function') {
+            try {
+                window.cerrarModales();
+            } catch (e) {}
         }
 
-        tbody.innerHTML = filas.map(r => `
-            <tr style="border-bottom:1px solid #e2e8f0;">
-                <td style="padding:9px 8px;font-weight:700;color:#1e293b;">${r.fecha === hoyStr ? `🟢 ${r.fecha} (Hoy)` : r.fecha}</td>
-                <td style="padding:9px 8px;text-align:center;">${r.tickets}</td>
-                <td style="padding:9px 8px;text-align:right;color:#15803d;">${fmt(r.efectivo)}</td>
-                <td style="padding:9px 8px;text-align:right;color:#1d4ed8;font-weight:600;">${fmt(r.tarjeta)}</td>
-                <td style="padding:9px 8px;text-align:right;color:#475569;">${fmt(r.transferencia)}</td>
-                <td style="padding:9px 8px;text-align:right;color:#b45309;">${fmt(r.credito)}</td>
-                <td style="padding:9px 8px;text-align:right;font-weight:800;color:#0f172a;">${fmt(r.total)}</td>
-                <td style="padding:9px 8px;text-align:center;">
-                    <button onclick="verTicketsDeFechaExacta('${r.fecha}')" style="background:#2563eb;color:#fff;border:none;border-radius:6px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;">Ver tickets</button>
-                </td>
-            </tr>
-        `).join('');
-    };
+        // Respaldo por si el contenedor sigue visible
+        let objetivo = cajaModal.closest('.modal') || cajaModal;
+        if (objetivo && window.getComputedStyle(objetivo).display !== 'none') {
+            objetivo.style.display = 'none';
+        }
 
-    selSuc.onchange = pintarTablaResumen;
-    document.getElementById('res_dias_rango').onchange = pintarTablaResumen;
-    pintarTablaResumen();
-};
-
-// Abre el visor directamente en una fecha específica (incluyendo ventas después de 6:00 PM)
-window.verTicketsDeFechaExacta = async function(fechaISO) {
-    const modalRes = document.getElementById('modalResumenDiasPOS');
-    if (modalRes) modalRes.style.display = 'none';
-
-    if (window.dbLocal?.ventas && typeof ventas !== 'undefined') {
-        const delDia = await dbLocal.ventas.where('fecha').equals(fechaISO).toArray().catch(() => []);
-        delDia.forEach(v => {
-            const idV = String(v.doc_id || v.id);
-            if (!ventas.some(x => String(x.doc_id || x.id) === idV)) {
-                ventas.push(v);
-            }
-        });
+        const inputCod = document.getElementById('v_cod');
+        if (inputCod) setTimeout(() => inputCod.focus(), 100);
     }
 
-    if (typeof abrirVisorTickets === 'function') abrirVisorTickets();
-    const dateInput = document.getElementById('visor_date');
-    if (dateInput) {
-        dateInput.value = fechaISO;
-        if (typeof filtrarVisorTickets === 'function') await filtrarVisorTickets(true);
-    }
-};
+    function asegurarBotonCerrar() {
+        const modal = buscarModalCobro();
+        if (!modal) return;
 
-// Inyectar botón "📅 Resumen por Días" junto a visor_date si aún no existe
-setTimeout(() => {
-    const visorDate = document.getElementById('visor_date');
-    if (visorDate && !document.getElementById('btn_resumen_dias_visor')) {
+        if (modal.querySelector('[data-btn-cerrar-cobro="1"]')) return;
+
+        const st = window.getComputedStyle(modal);
+        if (st.position === 'static') {
+            modal.style.position = 'relative';
+        }
+
         const btn = document.createElement('button');
-        btn.id = 'btn_resumen_dias_visor';
         btn.type = 'button';
-        btn.textContent = '📅 Resumen por Días';
-        btn.style.cssText = 'background:#1e3a8a;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer;margin-left:6px;';
-        btn.onclick = () => window.abrirResumenDiasAnteriores(15);
-        visorDate.parentNode?.insertBefore(btn, visorDate.nextSibling);
+        btn.setAttribute('data-btn-cerrar-cobro', '1');
+        btn.setAttribute('aria-label', 'Cerrar modal de cobro');
+        btn.textContent = '✕';
+        btn.style.cssText = [
+            'position:absolute',
+            'top:10px',
+            'right:10px',
+            'z-index:99999',
+            'width:36px',
+            'height:36px',
+            'border-radius:50%',
+            'border:none',
+            'background:rgba(15,23,42,0.78)',
+            'color:#ffffff',
+            'font-size:18px',
+            'font-weight:700',
+            'line-height:1',
+            'display:flex',
+            'align-items:center',
+            'justify-content:center',
+            'cursor:pointer',
+            'box-shadow:0 2px 8px rgba(0,0,0,0.25)'
+        ].join(';');
+
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            cerrarVentanaCobro(modal);
+        });
+
+        modal.appendChild(btn);
     }
-}, 1500);
+
+    const obs = new MutationObserver(() => asegurarBotonCerrar());
+    obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+    setTimeout(asegurarBotonCerrar, 300);
+})();
+
+
+
+
 
 window.auditarCapacidadSaaS = async function() {
     console.log("🔍 Iniciando escaneo de capacidad de VENTAS en la nube...");
