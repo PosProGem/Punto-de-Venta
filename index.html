@@ -1050,6 +1050,10 @@ body {
     <input type="checkbox" id="perm_cambio_sucursal" class="perm_check" value="cambiar_sucursal"> 
     🏢 Cambiar de Sucursal
 </label>
+<label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+    <input type="checkbox" id="perm_ajuste_sin_pin" class="perm_check" value="ajuste_sin_pin"> 🔓 Ajustar Stock sin PIN
+</label>
+
                     </div>
                     
                     <label style="font-size:11px; font-weight:bold; color:var(--info); margin-top:15px; margin-bottom:5px; display:block;">🏢 SUCURSALES PERMITIDAS:</label>
@@ -1326,10 +1330,9 @@ body {
         
         <div style="display: flex; gap: 10px; margin-top: 15px;">
             <button class="btn-final" style="background:var(--danger); color:white; flex: 1;" onclick="eliminarProductoDesdeEdicion()">🗑️ ELIMINAR</button>
-            <button class="btn-final" style="background:#eee; color:#333; flex: 1;" onclick="cerrarModales()">CANCELAR</button>
+            <button class="btn-final" style="background:#eee; color:#333; flex: 1;" onclick="cerrarModales(); if (typeof enfocarBuscadorInventario === 'function') enfocarBuscadorInventario();">CANCELAR</button>
             <button class="btn-final" style="background:var(--p); flex: 1;" onclick="guardarEdicion()">💾 GUARDAR CAMBIOS</button>
         </div>
-    </div>
 </div>
 
 <!-- Modal: Alta de Nuevo Producto (Diseño Nativo Exacto) -->
@@ -1781,7 +1784,7 @@ body {
         <label style="color:var(--danger); font-size:11px; font-weight:bold;">PIN DE ADMINISTRADOR REQUERIDO:</label>
         <input type="password" id="ajuste_admin_pin" placeholder="****" style="margin-bottom:15px; text-align:center; font-size:24px; letter-spacing: 5px;" onkeypress="if(event.key==='Enter') guardarAjusteStock()">
         <div style="display: flex; gap: 10px;">
-            <button class="btn-final" style="background:#eee; color:#333; flex: 1;" onclick="document.getElementById('modalAjusteStock').style.display='none'">CANCELAR</button>
+            <button class="btn-final" style="background:#eee; color:#333; flex: 1;" onclick="document.getElementById('modalAjusteStock').style.display='none'; enfocarBuscadorInventario();">CANCELAR</button>
             <button class="btn-final" style="background:var(--info); flex: 1;" onclick="guardarAjusteStock()">✅ ACTUALIZAR</button>
         </div>
     </div>
@@ -2708,6 +2711,6 @@ body {
 
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
-<script src="app.dev.js?v=38"></script>
+<script src="app.js?v=39"></script>
 </body>
 </html>

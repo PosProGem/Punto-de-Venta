@@ -2804,6 +2804,11 @@ window.guardarUsuario = async function() {
         permisos.push('cambiar_sucursal');
     }
 
+    // 👉 NUEVO: Lee la casilla de Ajustar Stock sin PIN
+    if (document.getElementById('perm_ajuste_sin_pin') && document.getElementById('perm_ajuste_sin_pin').checked) {
+        permisos.push('ajuste_sin_pin');
+    }
+
     let objetoUsuario = { 
         pin: pin, 
         tabs: tabs, 
@@ -2902,6 +2907,11 @@ function editarUsuario(nom) {
         // Por defecto, si no tiene nada (ej. Admin antiguo), le marcamos todas para no bloquearlo
         document.querySelectorAll('.cb-sucursal').forEach(cb => cb.checked = true);
     }
+    // 🔐 Cargar permisos especiales (inv_ciego, auditoria, cambiar_sucursal, ajuste_sin_pin)
+    const permisosUsuario = Array.isArray(u.permisos) ? u.permisos : [];
+    document.querySelectorAll('.perm_check').forEach(chk => {
+        chk.checked = permisosUsuario.includes(chk.value);
+    });
 
     document.getElementById('u_nombre').focus();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -3522,6 +3532,15 @@ window.descontarStock = function(cod, cantidad) {
         console.error("Error en descontarStock:", err);
     }
 };
+
+window.enfocarBuscadorInventario = function() {
+    const buscador = document.querySelector('input[placeholder*="Buscar por código o nombre"]');
+    if (!buscador) return;
+    setTimeout(() => {
+        buscador.focus();
+        if (buscador.value) buscador.select();
+    }, 80);
+};
 // Funciones de Ajuste Manual de Stock
 let codAjusteStock = "";
 function abrirAjusteStock(cod) {
@@ -3532,11 +3551,38 @@ function abrirAjusteStock(cod) {
     document.getElementById('ajuste_nom').innerText = p.nom;
     document.getElementById('ajuste_stock_actual').innerText = (p.stock && p.stock[sucursalActual]) || 0;
     document.getElementById('ajuste_nuevo_stock').value = "";
-    document.getElementById('ajuste_admin_pin').value = "";
+    
+    const inputPin = document.getElementById('ajuste_admin_pin');
+    inputPin.value = "";
+
+    // Si el usuario tiene el permiso "ajuste_sin_pin", ocultamos el PIN
+    const pedirPin = !puedeAjustarSinPin();
+    inputPin.style.display = pedirPin ? '' : 'none';
+    if (inputPin.previousElementSibling) {
+        inputPin.previousElementSibling.style.display = pedirPin ? '' : 'none';
+    }
+    const inputStock = document.getElementById('ajuste_nuevo_stock');
+    inputStock.onkeydown = function(e) {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            if (pedirPin) {
+                inputPin.focus();
+            } else {
+                guardarAjusteStock();
+            }
+        }
+    };
+
+    inputPin.onkeydown = function(e) {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            guardarAjusteStock();
+        }
+    };
+
     document.getElementById('modalAjusteStock').style.display = 'block';
     setTimeout(() => document.getElementById('ajuste_nuevo_stock').focus(), 100);
 }
-
 
 
 function confirmarReiniciarInv() {
@@ -3778,6 +3824,7 @@ async function guardarEdicion() {
     
     if(typeof cerrarModales === 'function') cerrarModales(); 
     if(typeof renderTablaInventario === 'function') renderTablaInventario();
+    if (typeof enfocarBuscadorInventario === 'function') enfocarBuscadorInventario();
 }
 async function eliminarProductoDesdeEdicion() {
     let cod = document.getElementById('e_cod_original').value;
@@ -3834,6 +3881,7 @@ async function eliminarProductoDesdeEdicion() {
     if (typeof cerrarModales === 'function') cerrarModales();
     if (typeof renderTablaInventario === 'function') renderTablaInventario();
     if (typeof filtrarInventario === 'function') filtrarInventario();
+     if (typeof enfocarBuscadorInventario === 'function') enfocarBuscadorInventario();
 }
 //Comienza el Bloque de Importacion Masiva
 // Opciones disponibles para mapear
@@ -7283,10 +7331,14 @@ window.guardarAjusteStock = async function() {
         
         if (isNaN(nuevoStock) || nuevoStock < 0) {
             alert("⚠️ Cantidad inválida.");
-            return; // Importante salir de aquí si hay error
+            return;
         }
+
+        // 👇 true por defecto; false si el cliente desactivó el PIN en Ajuste Manual de Stock
+        const pedirPin = !puedeAjustarSinPin();
+        const pinValido = !pedirPin || (usuariosData["Admin"] && usuariosData["Admin"].pin === pin);
         
-        if (usuariosData["Admin"] && usuariosData["Admin"].pin === pin) {
+        if (pinValido) {
             let pO = inv[codAjusteStock] || {};
             let codMaestro = (pO.grupo && inv[pO.grupo]) ? pO.grupo : codAjusteStock;
             let pMaestro = inv[codMaestro] || pO;
@@ -7354,13 +7406,13 @@ window.guardarAjusteStock = async function() {
                 document.getElementById('modalAjusteStock').style.display = 'none';
                 alert("✅ Stock ajustado y guardado correctamente.");
             } else {
-                // Si ambos fallan por falta de internet, no bloqueamos al usuario, confirmamos que se guardó local
                 document.getElementById('modalAjusteStock').style.display = 'none';
                 alert("⚠️ Stock guardado localmente (La nube no respondió o estás offline).");
             }
             
             if (typeof renderTablaInventario === 'function') renderTablaInventario();
             if (typeof renderI === 'function') renderI(); 
+           if (typeof enfocarBuscadorInventario === 'function') enfocarBuscadorInventario();
 
         } else {
             alert("❌ PIN Incorrecto.");
@@ -12237,6 +12289,13 @@ function cerrarModales() {
         if(tabActual === 'c-tab') {
             let inputC = document.getElementById('c_cod');
             if(inputC) inputC.focus({ preventScroll: true }); 
+        }
+        if(tabActual === 'i-tab') {
+            let inputI = document.querySelector('input[placeholder*="Buscar por código o nombre"]');
+            if(inputI) {
+                inputI.focus({ preventScroll: true });
+                if(inputI.value) inputI.select();
+            }
         }
     }, 150); 
 }
@@ -18821,6 +18880,14 @@ if (!window._listenerOnlineComprasInstalado) {
     });
 }
 
+function puedeAjustarSinPin() {
+    const u = (typeof usuariosData !== 'undefined' && typeof usuarioActual !== 'undefined')
+        ? usuariosData[usuarioActual]
+        : null;
+    if (!u) return false;
+    const lista = u.permisos || u.perms || u.accesos || [];
+    return Array.isArray(lista) && lista.includes('ajuste_sin_pin');
+}
 
 
 
