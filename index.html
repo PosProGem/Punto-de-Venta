@@ -640,7 +640,7 @@ body {
     <button class="flecha-scroll flecha-izq" onclick="moverCarrusel(this, -1)">◀</button>
     
     
-    <input type="text" id="buscar_inv" placeholder="🔍 Buscar por código o nombre..." onkeyup="filtrarInventario(false, event)" style="flex: 1 1 200px; min-width: 220px; font-size:16px; padding:12px; border-radius: 6px; border: 1px solid #ccc;">
+    <input type="text" id="buscar_inv" placeholder="🔍 Buscar por código o nombre..." oninput="filtrarInventario(false, event)" onkeyup="filtrarInventario(false, event)" style="flex: 1 1 200px; min-width: 220px; font-size:16px; padding:12px; border-radius: 6px; border: 1px solid #ccc;">
     
     <select id="filtro_dep" onchange="filtrarInventario()" style="flex: 1 1 150px; min-width: 160px; font-size:14px; padding:10px; border-radius: 6px; border: 1px solid #ccc;">
         <option value="">📁 Todos los Deptos</option>
@@ -2711,6 +2711,6 @@ body {
 
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
-<script src="app.js?v=39"></script>
+<script src="app.dev.js?v=39"></script>
 </body>
 </html>
