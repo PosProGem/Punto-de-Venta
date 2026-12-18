@@ -1129,6 +1129,66 @@ body {
                     <button class="btn-final" style="background:var(--p); width:100%; box-sizing: border-box; white-space: normal;" onclick="guardarConfigTicket()">💾 GUARDAR FORMATO</button>
                 </div>
 
+                <div id="card-ajustes-impresora" style="background:#fff; border:1px solid #ddd; border-radius:10px; padding:15px; margin-top:15px;">
+    <h3 style="margin-top:0; color:#222;">🖨️ Configuración de Impresora (Este Dispositivo)</h3>
+
+    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:12px;">
+        <div>
+            <label style="font-size:12px; font-weight:bold; color:#555;">MODO DE IMPRESIÓN</label>
+            <select id="cfg_imp_modo" onchange="guardarConfigImpresora()" style="width:100%; padding:10px; border-radius:6px; border:1px solid #ccc;">
+    <option value="navegador">🌐 Navegador (window.print)</option>
+    <option value="webusb">⚡ Directo WebUSB (POS-58 / WinUSB)</option>
+    <option value="serial">🔌 Directo Serial / COM (WebSerial)</option>
+</select>
+        </div>
+
+        <div>
+            <label style="font-size:12px; font-weight:bold; color:#555;">TAMAÑO DE ROLLO</label>
+            <select id="cfg_imp_ancho" onchange="guardarConfigImpresora()" style="width:100%; padding:10px; border-radius:6px; border:1px solid #ccc;">
+                <option value="58">58 mm (Ticket chico - 32 cols)</option>
+                <option value="80">80 mm (Ticket ancho - 48 cols)</option>
+            </select>
+        </div>
+
+        <div>
+            <label style="font-size:12px; font-weight:bold; color:#555;">TAMAÑO DE LETRA (CSS)</label>
+            <input type="number" id="cfg_imp_font" min="9" max="18" value="12" onchange="guardarConfigImpresora()" style="width:100%; padding:10px; border-radius:6px; border:1px solid #ccc;">
+        </div>
+
+        <div>
+            <label style="font-size:12px; font-weight:bold; color:#555;">AVANCE FINAL (RENGLONES)</label>
+            <input type="number" id="cfg_imp_feed" min="0" max="10" value="3" onchange="guardarConfigImpresora()" style="width:100%; padding:10px; border-radius:6px; border:1px solid #ccc;">
+        </div>
+
+        <div>
+            <label style="font-size:12px; font-weight:bold; color:#555;">VELOCIDAD USB/COM (BAUDIOS)</label>
+            <select id="cfg_imp_baud" onchange="guardarConfigImpresora()" style="width:100%; padding:10px; border-radius:6px; border:1px solid #ccc;">
+                <option value="9600">9600 (Estándar POS-58)</option>
+                <option value="19200">19200</option>
+                <option value="38400">38400</option>
+                <option value="115200">115200 (Rápido / 80mm)</option>
+            </select>
+        </div>
+
+        <div style="display:flex; align-items:center; padding-top:18px;">
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; font-weight:bold;">
+                <input type="checkbox" id="cfg_imp_corte" onchange="guardarConfigImpresora()">
+                <span>✂️ Tiene corte automático</span>
+            </label>
+        </div>
+    </div>
+
+    <div style="display:flex; gap:10px; margin-top:15px; flex-wrap:wrap;">
+        <button type="button" onclick="vincularPuertoImpresora()" style="padding:10px 15px; background:#0d6efd; color:#fff; border:none; border-radius:6px; font-weight:bold; cursor:pointer;">
+            🔌 Vincular Puerto USB/COM
+        </button>
+        <button type="button" onclick="probarImpresionConfig()" style="padding:10px 15px; background:#198754; color:#fff; border:none; border-radius:6px; font-weight:bold; cursor:pointer;">
+            🧾 Imprimir Prueba
+        </button>
+        <span id="estado_imp_serial" style="align-self:center; font-size:12px; color:#666;"></span>
+    </div>
+</div>
+
                 <!-- 6. MERCADO PAGO -->
                 <div class="dash-card" style="border-top:4px solid #009ee3; background:#f0f8ff; width: 100%; box-sizing: border-box;">
                     <h3 style="margin-top:0; color:#009ee3;">💳 Terminal Mercado Pago</h3>
@@ -1333,6 +1393,7 @@ body {
             <button class="btn-final" style="background:#eee; color:#333; flex: 1;" onclick="cerrarModales(); if (typeof enfocarBuscadorInventario === 'function') enfocarBuscadorInventario();">CANCELAR</button>
             <button class="btn-final" style="background:var(--p); flex: 1;" onclick="guardarEdicion()">💾 GUARDAR CAMBIOS</button>
         </div>
+</div>
 </div>
 
 <!-- Modal: Alta de Nuevo Producto (Diseño Nativo Exacto) -->
@@ -1548,7 +1609,7 @@ body {
                 <tbody id="visor_items"></tbody>
             </table>
             <div class="total-gigante" style="border-top: 2px dashed #000; margin-top: 10px; padding-top: 10px; text-align: right;">
-                <b>TOTAL: >$</span><span id="visor_total">0.00</span></b>
+                <b>TOTAL: $<span id="visor_total">0.00</span></b>
             </div>
             <div style="text-align: left; margin-top: 5px;">
                 PAGO: <span id="visor_metodo"></span><br>
@@ -2711,6 +2772,6 @@ body {
 
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
-<script src="app.dev.js?v=39"></script>
+<script src="app.js?v=41"></script>
 </body>
 </html>

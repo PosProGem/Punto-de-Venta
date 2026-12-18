@@ -9538,9 +9538,95 @@ function actualizarGraficasBI(vDia, uDia, deps, cajs, horas) {
 // ====================================================================
 // === VISORES Y TICKETS (VENTAS Y COMPRAS) ===
 // ====================================================================
-function imprimirTicket(divId) { document.querySelectorAll('.print-active').forEach(e => e.classList.remove('print-active')); document.getElementById(divId).classList.add('print-active'); window.print(); }
+// Extrae los datos actuales de #ticket_print_area para pasarlos a imprimirTicketSistema
+function extraerDatosTicketDOM() {
+    const getTxt = id => (document.getElementById(id)?.innerText || '').trim();
+    const limpiarMonto = str => parseFloat(String(str || '0').replace(/[^0-9.-]/g, '')) || 0;
 
+    // 1. Separar "18/12/2026, 16:34:15 - San Martin" si vienen juntos en #ticket_fecha
+    let rawFecha = getTxt('ticket_fecha');
+    let fecha = rawFecha;
+    let sucursal = getTxt('ticket_print_nombre');
 
+    if (rawFecha.includes(' - ')) {
+        const partes = rawFecha.split(' - ');
+        fecha = partes[0].trim();
+        if (!sucursal) sucursal = partes.slice(1).join(' - ').trim();
+    }
+
+    // 2. Leer cliente si existe en pantalla (ej. "Cliente: Público General")
+    let cliente = getTxt('ticket_cliente') || 'Publico General';
+    if (!document.getElementById('ticket_cliente')) {
+        const areaTexto = document.getElementById('ticket_print_area')?.innerText || '';
+        const matchCli = areaTexto.match(/Cliente:\s*(.+)/i);
+        if (matchCli) cliente = matchCli[1].trim();
+    }
+    cliente = cliente.replace(/^Cliente:\s*/i, '').trim();
+
+    // 3. Leer filas de productos de #ticket_items
+    const items = [];
+    document.querySelectorAll('#ticket_items tr').forEach(tr => {
+        const td = tr.querySelectorAll('td');
+        if (td.length >= 3) {
+            items.push({
+                cant: td[0].innerText.trim(),
+                nombre: td[1].innerText.trim(),
+                importe: limpiarMonto(td[2].innerText)
+            });
+        }
+    });
+
+    return {
+        sucursal: sucursal || (typeof sucursalActual !== 'undefined' ? sucursalActual : 'MI NEGOCIO'),
+        detalles: getTxt('ticket_print_detalles'),
+        fecha: fecha,
+        cliente: cliente,
+        items: items,
+        total: limpiarMonto(getTxt('ticket_total')),
+        metodo: getTxt('ticket_metodo').replace(/^M[eé]todo:\s*/i, '') || 'Efectivo',
+        pagoCon: limpiarMonto(getTxt('ticket_pagado')),
+        cambio: limpiarMonto(getTxt('ticket_cambio')),
+        atendio: getTxt('ticket_cajero').replace(/^Atendi[oó]:\s*/i, ''),
+        mensaje: getTxt('ticket_print_mensaje') || 'Gracias por su Preferencia\nNo fiscal'
+    };
+}
+
+// Reemplazo directo de tu imprimirTicket original
+window.imprimirTicket = async function(divId) {
+    // Tu lógica original queda intacta como función de respaldo (y para otros reportes/cortes)
+    const imprimirPorNavegador = () => {
+        document.querySelectorAll('.print-active').forEach(e => e.classList.remove('print-active'));
+        const target = document.getElementById(divId);
+        if (target) target.classList.add('print-active');
+        window.print();
+    };
+
+    const cerrarModalAlTerminar = () => {
+        const modal = document.getElementById('modalTicket');
+        if (!modal || getComputedStyle(modal).display === 'none') return;
+
+        // Dispara el botón CERRAR real para que tu POS limpie estados y devuelva el foco al buscador
+        const btnCerrar = Array.from(modal.querySelectorAll('button'))
+            .find(b => /cerrar/i.test(b.innerText));
+
+        if (btnCerrar) {
+            btnCerrar.click();
+        } else {
+            modal.style.display = 'none';
+        }
+    };
+
+    // Si es el ticket de venta, pasa por el motor unificado (WebUSB / Serial / Navegador)
+    if (divId === 'ticket_print_area' && typeof window.imprimirTicketSistema === 'function') {
+        const datos = extraerDatosTicketDOM();
+        await window.imprimirTicketSistema(datos, imprimirPorNavegador);
+        cerrarModalAlTerminar();
+        return;
+    }
+
+    // Si llamas imprimirTicket('otro_div_de_corte_o_reporte'), usa window.print() normal
+    imprimirPorNavegador();
+};
 
 
 // ====================================================================
@@ -10113,8 +10199,18 @@ function seleccionarBusqueda(cod) {
 
 
 let html5QrcodeScannerPrincipal = null;
+window.camaraModoContinuo = window.camaraModoContinuo ?? false;
+let _procesandoLecturaCamara = false;
+let _ultimoInputDestinoCamara = 'v_cod';
+
+window.toggleCamaraModoContinuo = function(activo) {
+    window.camaraModoContinuo = Boolean(activo);
+};
 
 window.abrirEscanerCamara = function(destinoInputId = 'v_cod') {
+    _ultimoInputDestinoCamara = destinoInputId;
+    _procesandoLecturaCamara = false;
+
     // ==========================================
     // 🧹 1. BARREDORA: MATAMOS CUALQUIER CÁMARA ABIERTA
     // ==========================================
@@ -10137,6 +10233,11 @@ window.abrirEscanerCamara = function(destinoInputId = 'v_cod') {
             <div style="background:white; padding:15px; border-radius:10px; width:95%; max-width:400px; text-align:center;">
                 <h3 style="margin-top:0; color:#333;">📷 Escanea el Código</h3>
                 <div id="lector-qr-ventas" style="width:100%; min-height:250px; background:#000; margin-bottom:10px;"></div>
+
+                <label style="display:flex; align-items:center; justify-content:center; gap:8px; margin-bottom:12px; cursor:pointer; font-size:14px; color:#222; font-weight:600;">
+                    <input type="checkbox" id="chk-camara-continua" onchange="toggleCamaraModoContinuo(this.checked)">
+                    <span>🔁 Reabrir cámara tras Enter (hasta detener)</span>
+                </label>
                 
                 <div id="log-celular" style="background:#f8d7da; color:#721c24; font-size:12px; padding:10px; margin-bottom:15px; text-align:left; border-radius:5px; word-wrap:break-word;">
                     Limpiando hardware...
@@ -10146,6 +10247,11 @@ window.abrirEscanerCamara = function(destinoInputId = 'v_cod') {
             </div>
         `;
         document.body.appendChild(modal);
+    }
+
+    const chkContinuo = document.getElementById('chk-camara-continua');
+    if (chkContinuo) {
+        chkContinuo.checked = Boolean(window.camaraModoContinuo);
     }
 
     modal.style.cssText = 'display:flex !important; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.9); z-index:999999; flex-direction:column; justify-content:center; align-items:center;';
@@ -10173,14 +10279,32 @@ window.abrirEscanerCamara = function(destinoInputId = 'v_cod') {
                     ]
                 },
                 (codigoDetectado) => {
+                    if (_procesandoLecturaCamara) return;
+                    _procesandoLecturaCamara = true;
+
                     if (navigator.vibrate) navigator.vibrate(80);
-                    cerrarEscanerCamara();
+
+                    const seguirAbierta = Boolean(window.camaraModoContinuo);
+                    cerrarEscanerCamara({ mantenerModoContinuo: seguirAbierta });
                     
                     let input = document.getElementById(destinoInputId);
-                    if(input) {
+                    if (input) {
                         input.value = codigoDetectado;
-                        input.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter' }));
-                        input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+                        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+                        input.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', bubbles: true }));
+                        input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+                    }
+
+                    if (seguirAbierta) {
+                        setTimeout(() => {
+                            if (window.camaraModoContinuo) {
+                                window.abrirEscanerCamara(_ultimoInputDestinoCamara);
+                            } else {
+                                _procesandoLecturaCamara = false;
+                            }
+                        }, 700);
+                    } else {
+                        _procesandoLecturaCamara = false;
                     }
                 },
                 (error) => { /* Silenciar estática */ }
@@ -10189,24 +10313,31 @@ window.abrirEscanerCamara = function(destinoInputId = 'v_cod') {
                 log.style.background = "#d4edda";
                 log.style.color = "#155724";
             }).catch(err => {
+                _procesandoLecturaCamara = false;
                 log.innerHTML += `<br><b>🚨 ERROR:</b> ${err}`;
             });
         } catch (e) {
+            _procesandoLecturaCamara = false;
             log.innerHTML += `<br><b>💥 ERROR FATAL:</b> ${e}`;
         }
     }, 600); 
 };
 
-window.cerrarEscanerCamara = function() {
+window.cerrarEscanerCamara = function(opts = {}) {
+    if (!opts.mantenerModoContinuo) {
+        window.camaraModoContinuo = false;
+        _procesandoLecturaCamara = false;
+        const chkContinuo = document.getElementById('chk-camara-continua');
+        if (chkContinuo) chkContinuo.checked = false;
+    }
+
     let modal = document.getElementById('modal-camara-ventas');
-    if(modal) modal.style.display = 'none';
+    if (modal) modal.style.display = 'none';
     
     if (html5QrcodeScannerPrincipal) {
-        html5QrcodeScannerPrincipal.stop().then(() => {
-            html5QrcodeScannerPrincipal = null;
-        }).catch(err => {
-            html5QrcodeScannerPrincipal = null;
-        });
+        const scannerActual = html5QrcodeScannerPrincipal;
+        html5QrcodeScannerPrincipal = null;
+        scannerActual.stop().catch(() => {});
     }
 };
 // ==========================================
@@ -18889,7 +19020,501 @@ function puedeAjustarSinPin() {
     return Array.isArray(lista) && lista.includes('ajuste_sin_pin');
 }
 
+// =========================================================
+// ⚙️ CONFIGURACIÓN Y MOTOR DE IMPRESIÓN MULTITAMAÑO (58/80)
+// =========================================================
+const CLAVE_CFG_IMPRESORA = 'pos_cfg_impresora_v1';
+window.puertoImpresoraPos = null;
 
+window.obtenerConfigImpresora = function() {
+    const porDefecto = {
+        modo: 'navegador', // 'navegador' | 'serial'
+        ancho: 58,         // 58 | 80
+        fontSize: 12,      // px para CSS
+        feedLines: 3,      // renglones al final en ESC/POS
+        baudRate: 9600,    // 9600 | 19200 | 38400 | 115200
+        autoCut: false     // guillotina automática
+    };
+    try {
+        const guardado = JSON.parse(localStorage.getItem(CLAVE_CFG_IMPRESORA) || '{}');
+        return { ...porDefecto, ...guardado };
+    } catch (_) {
+        return porDefecto;
+    }
+};
+
+// Aplica variables CSS y regla @page dinámica según 58mm u 80mm
+window.aplicarEstilosImpresoraCSS = function() {
+    const cfg = window.obtenerConfigImpresora();
+    const es80 = Number(cfg.ancho) === 80;
+
+    const anchoPapel = es80 ? '80mm' : '58mm';
+    // Área real que quema el cabezal (puedes subir a '54mm'/'76mm' si en tu navegador se ve muy angosto)
+    const anchoUtil  = cfg.anchoUtilMm ? `${cfg.anchoUtilMm}mm` : (es80 ? '72mm' : '48mm');
+
+    document.documentElement.style.setProperty('--ticket-width', anchoUtil);
+    document.documentElement.style.setProperty('--ticket-font', `${Number(cfg.fontSize) || 12}px`);
+
+    let styleTag = document.getElementById('dynamic-print-size');
+    if (!styleTag) {
+        styleTag = document.createElement('style');
+        styleTag.id = 'dynamic-print-size';
+        document.head.appendChild(styleTag);
+    }
+    styleTag.textContent = `
+        @media print {
+            @page { size: ${anchoPapel} auto; margin: 0; }
+        }
+    `;
+};
+
+window.cargarUIConfigImpresora = function() {
+    const cfg = window.obtenerConfigImpresora();
+    const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = val; };
+    setVal('cfg_imp_modo', cfg.modo);
+    setVal('cfg_imp_ancho', String(cfg.ancho));
+    setVal('cfg_imp_font', cfg.fontSize);
+    setVal('cfg_imp_feed', cfg.feedLines);
+    setVal('cfg_imp_baud', String(cfg.baudRate));
+
+    const chk = document.getElementById('cfg_imp_corte');
+    if (chk) chk.checked = Boolean(cfg.autoCut);
+
+    window.aplicarEstilosImpresoraCSS();
+};
+
+window.guardarConfigImpresora = function() {
+    let prev = {};
+    try { prev = JSON.parse(localStorage.getItem(CLAVE_CFG_IMPRESORA) || '{}'); } catch (_) {}
+
+    const cfg = {
+        ...prev, // Conserva usbVendorId / usbProductId si ya había una impresora USB vinculada
+        modo: document.getElementById('cfg_imp_modo')?.value || 'navegador',
+        ancho: Number(document.getElementById('cfg_imp_ancho')?.value || 58),
+        fontSize: Number(document.getElementById('cfg_imp_font')?.value || 12),
+        feedLines: Math.max(0, Math.min(10, Number(document.getElementById('cfg_imp_feed')?.value ?? 4))),
+        baudRate: Number(document.getElementById('cfg_imp_baud')?.value || 9600),
+        autoCut: Boolean(document.getElementById('cfg_imp_corte')?.checked)
+    };
+    localStorage.setItem(CLAVE_CFG_IMPRESORA, JSON.stringify(cfg));
+    if (typeof window.aplicarEstilosImpresoraCSS === 'function') {
+        window.aplicarEstilosImpresoraCSS();
+    }
+    window.actualizarEstadoImpresoraUI();
+};
+
+// Muestra en la etiqueta gris el estado real según el modo elegido
+window.actualizarEstadoImpresoraUI = async function(msgManual = '') {
+    const lbl = document.getElementById('estado_imp_serial');
+    if (!lbl) return;
+    const cfg = window.obtenerConfigImpresora();
+
+    // Atenuar selector de baudios cuando no se usa Serial/COM
+    const wrapBaud = document.getElementById('cfg_imp_baud')?.parentElement;
+    if (wrapBaud) wrapBaud.style.opacity = cfg.modo === 'serial' ? '1' : '0.45';
+
+    if (msgManual) {
+        lbl.textContent = msgManual;
+        return;
+    }
+
+    if (cfg.modo === 'navegador') {
+        lbl.textContent = '🌐 Modo navegador activo (window.print)';
+    } else if (cfg.modo === 'webusb') {
+        if (!('usb' in navigator)) {
+            lbl.textContent = '⚠️ Este navegador no soporta WebUSB';
+            return;
+        }
+        const devs = await navigator.usb.getDevices();
+        const dev = devs.find(d => d.vendorId === (cfg.usbVendorId || 0x0416)) || devs[0];
+        lbl.textContent = dev
+            ? `✅ WebUSB lista: ${(dev.productName || 'POS USB').trim()}`
+            : '🔌 Pulsa "Vincular Puerto USB/COM" para autorizar USB';
+    } else if (cfg.modo === 'serial') {
+        if (!('serial' in navigator)) {
+            lbl.textContent = '⚠️ Este navegador no soporta WebSerial';
+            return;
+        }
+        const puertos = await navigator.serial.getPorts();
+        lbl.textContent = (window.puertoImpresoraPos || puertos.length > 0)
+            ? `✅ Puerto COM autorizado (${cfg.baudRate || 9600} bps)`
+            : '🔌 Pulsa "Vincular Puerto USB/COM" para elegir COM';
+    }
+};
+
+// Botón azul: Conectar o elegir dispositivo según esté en WebUSB o en Serial/COM
+window.vincularPuertoImpresora = async function(forzarSelector = true) {
+    const lbl = document.getElementById('estado_imp_serial');
+    const cfg = window.obtenerConfigImpresora();
+
+    if (cfg.modo === 'navegador') {
+        if (forzarSelector) {
+            alert('Selecciona primero "Directo WebUSB" o "Directo Serial / COM" en Modo de Impresión.');
+        }
+        return null;
+    }
+
+    // --- MODO 1: WEBUSB (WinUSB / POS-58) ---
+    if (cfg.modo === 'webusb') {
+        if (!('usb' in navigator)) {
+            if (forzarSelector) alert('Este navegador no soporta WebUSB. Usa Chrome o Edge en PC.');
+            return null;
+        }
+        try {
+            let dev = null;
+            if (forzarSelector) {
+                dev = await navigator.usb.requestDevice({ filters: [] });
+            } else {
+                const devs = await navigator.usb.getDevices();
+                dev = devs.find(d => d.vendorId === cfg.usbVendorId && (!cfg.usbProductId || d.productId === cfg.usbProductId))
+                   || devs.find(d => d.vendorId === 0x0416)
+                   || devs[0];
+                if (!dev) dev = await navigator.usb.requestDevice({ filters: [] });
+            }
+
+            // Guardar VID/PID en la misma configuración para recordarla siempre
+            const nuevaCfg = {
+                ...cfg,
+                usbVendorId: dev.vendorId,
+                usbProductId: dev.productId,
+                usbNombre: (dev.productName || 'POS USB').trim()
+            };
+            localStorage.setItem(CLAVE_CFG_IMPRESORA, JSON.stringify(nuevaCfg));
+            if (lbl) lbl.textContent = `✅ WebUSB vinculada: ${nuevaCfg.usbNombre}`;
+            return dev;
+        } catch (err) {
+            if (err.name !== 'NotFoundError') console.warn('No se vinculó WebUSB:', err);
+            if (lbl) lbl.textContent = '⚠️ Sin impresora USB vinculada';
+            return null;
+        }
+    }
+
+    // --- MODO 2: WEBSERIAL (Puerto COM) ---
+    if (!('serial' in navigator)) {
+        if (forzarSelector) alert('Este navegador no soporta WebSerial. Usa Chrome o Edge en PC.');
+        return null;
+    }
+    try {
+        if (window.puertoImpresoraPos && window.puertoImpresoraPos.readable && forzarSelector) {
+            try { await window.puertoImpresoraPos.close(); } catch (_) {}
+            window.puertoImpresoraPos = null;
+        }
+
+        if (forzarSelector) {
+            window.puertoImpresoraPos = await navigator.serial.requestPort();
+        } else {
+            const puertos = await navigator.serial.getPorts();
+            window.puertoImpresoraPos = puertos[0] || await navigator.serial.requestPort();
+        }
+
+        if (!window.puertoImpresoraPos.readable) {
+            await window.puertoImpresoraPos.open({ baudRate: cfg.baudRate || 9600 });
+        }
+        if (lbl) lbl.textContent = `✅ Puerto conectado (${cfg.baudRate} bps)`;
+        return window.puertoImpresoraPos;
+    } catch (err) {
+        console.warn('No se vinculó puerto serial:', err);
+        if (lbl) lbl.textContent = '⚠️ Sin puerto vinculado';
+        return null;
+    }
+};
+
+function limpiarTextoTermico(str) {
+    return String(str || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/ñ/g, 'n')
+        .replace(/Ñ/g, 'N')
+        .replace(/[¡¿]/g, '')
+        .replace(/[^\x20-\x7E\n]/g, '');
+}
+
+// Formatea 3 columnas adaptándose a 32 cols (58mm) o 48 cols (80mm)
+function formatearLineaItem(cant, desc, imp, totalCols) {
+    const wCant = totalCols >= 48 ? 6 : 4;
+    const wImp  = totalCols >= 48 ? 11 : 9;
+    const wDesc = totalCols - wCant - wImp;
+
+    const colCant = String(cant).padEnd(wCant, ' ').slice(0, wCant);
+    const colImp  = String(imp).padStart(wImp, ' ').slice(-wImp);
+    let texto = limpiarTextoTermico(desc).trim();
+
+    const lineas = [];
+    lineas.push(colCant + texto.slice(0, wDesc).padEnd(wDesc, ' ') + colImp);
+
+    let resto = texto.slice(wDesc).trim();
+    const sangria = ' '.repeat(wCant);
+    while (resto.length > 0) {
+        lineas.push(sangria + resto.slice(0, wDesc));
+        resto = resto.slice(wDesc).trim();
+    }
+    return lineas.join('\n') + '\n';
+}
+
+// Construye el Uint8Array puro ESC/POS (sirve idéntico para WebUSB y para WebSerial)
+function construirBytesTicketEscPos(datosVenta, cfg) {
+    const cols = Number(cfg.ancho) === 80 ? 48 : 32;
+    const enc = new TextEncoder();
+    const bytes = [];
+    const push = (...a) => bytes.push(...a);
+    const txt = s => push(...enc.encode(limpiarTextoTermico(s)));
+
+    const sep = '-'.repeat(cols) + '\n';
+    const wCant = cols >= 48 ? 6 : 4;
+    const wImp  = cols >= 48 ? 11 : 9;
+    const wDesc = cols - wCant - wImp;
+    const headerTabla = 'Cant'.padEnd(wCant, ' ') + 'Desc'.padEnd(wDesc, ' ') + 'Importe'.padStart(wImp, ' ') + '\n';
+
+    // Inicializar + Encabezado centrado en doble tamaño y negrita
+    push(0x1B, 0x40);                         // ESC @ (Init)
+    push(0x1B, 0x61, 0x01, 0x1B, 0x45, 0x01, 0x1D, 0x21, 0x11);
+    txt((datosVenta.sucursal || 'MI NEGOCIO') + '\n');
+    push(0x1D, 0x21, 0x00, 0x1B, 0x45, 0x00); // Tamaño normal, sin negrita
+
+    if (datosVenta.detalles) {
+        txt(datosVenta.detalles + '\n');
+    }
+    txt('COMPROBANTE DE VENTA\n');
+    txt(sep);
+
+    // Datos de fecha y cliente a la izquierda (compactando fecha en 58mm para no partir la última letra)
+    push(0x1B, 0x61, 0x00);
+    const fechaCompacta = String(datosVenta.fecha || '').replace(', ', ' ');
+    let lineaFecha = datosVenta.sucursal ? `${fechaCompacta} ${datosVenta.sucursal}` : fechaCompacta;
+    if (lineaFecha.length > cols && datosVenta.sucursal) {
+        txt(fechaCompacta + '\n');
+    } else if (lineaFecha.trim()) {
+        txt(lineaFecha + '\n');
+    }
+    txt(`Cliente: ${datosVenta.cliente || 'Publico General'}\n`);
+
+    push(0x1B, 0x45, 0x01);
+    txt(headerTabla);
+    push(0x1B, 0x45, 0x00);
+    txt(sep);
+
+    // Productos
+    (datosVenta.items || []).forEach(it => {
+        txt(formatearLineaItem(it.cant, it.nombre, `$${Number(it.importe || 0).toFixed(2)}`, cols));
+    });
+
+    // Totales a la derecha
+    txt(sep);
+    push(0x1B, 0x61, 0x02, 0x1B, 0x45, 0x01);
+    txt(`TOTAL: $${Number(datosVenta.total || 0).toFixed(2)}\n`);
+    push(0x1B, 0x45, 0x00);
+    txt(`Metodo: ${datosVenta.metodo || 'Efectivo'}\n`);
+    txt(`Pago con: $${Number(datosVenta.pagoCon || 0).toFixed(2)}\n`);
+    txt(`Cambio/Deuda: $${Number(datosVenta.cambio || 0).toFixed(2)}\n`);
+    if (datosVenta.atendio) {
+        txt(`Atendio: ${datosVenta.atendio}\n`);
+    }
+
+    // Pie de ticket + avance configurado + corte opcional
+    push(0x1B, 0x61, 0x01);
+    txt('\n' + (datosVenta.mensaje || 'Gracias por su Preferencia\nNo fiscal') + '\n');
+
+    const saltos = Math.max(0, Number(cfg.feedLines ?? 4));
+    if (saltos > 0) txt('\n'.repeat(saltos));
+
+    if (cfg.autoCut) {
+        push(0x1D, 0x56, 0x01); // GS V 1 (Corte parcial estándar)
+    }
+
+    return new Uint8Array(bytes);
+}
+
+// Envía los bytes ESC/POS por el canal configurado (WebUSB o WebSerial)
+window.imprimirTicketEscPos = async function(datosVenta) {
+    const cfg = window.obtenerConfigImpresora();
+    const payload = construirBytesTicketEscPos(datosVenta, cfg);
+
+    // --- CANAL WEBUSB ---
+    if (cfg.modo === 'webusb') {
+        const dev = await window.vincularPuertoImpresora(false);
+        if (!dev) return false;
+
+        let ifaceNum = 0, epOut = null;
+        try {
+            if (!dev.opened) await dev.open();
+            if (dev.configuration === null) await dev.selectConfiguration(1);
+
+            for (const iface of dev.configuration.interfaces) {
+                const ep = iface.alternate.endpoints.find(e => e.direction === 'out');
+                if (ep) {
+                    ifaceNum = iface.interfaceNumber;
+                    epOut = ep.endpointNumber;
+                    break;
+                }
+            }
+            if (epOut === null) throw new Error('No se encontró endpoint OUT en la impresora USB');
+
+            await dev.claimInterface(ifaceNum);
+            await dev.transferOut(epOut, payload);
+            await dev.releaseInterface(ifaceNum);
+            await dev.close();
+            return true;
+        } catch (err) {
+            console.error('❌ Error al imprimir por WebUSB:', err);
+            if (dev && dev.opened) { try { await dev.close(); } catch (_) {} }
+            return false;
+        }
+    }
+
+    // --- CANAL WEBSERIAL ---
+    if (cfg.modo === 'serial') {
+        const port = window.puertoImpresoraPos || await window.vincularPuertoImpresora(false);
+        if (!port) return false;
+
+        const writer = port.writable.getWriter();
+        try {
+            await writer.write(payload);
+            return true;
+        } catch (err) {
+            console.error('❌ Error al imprimir por WebSerial:', err);
+            return false;
+        } finally {
+            writer.releaseLock();
+        }
+    }
+
+    return false;
+};
+
+// Función puente única: decide sola entre WebUSB, WebSerial o window.print()
+window.imprimirTicketSistema = async function(datosVenta, fallbackPrintFn) {
+    const cfg = window.obtenerConfigImpresora();
+
+    if ((cfg.modo === 'webusb' && 'usb' in navigator) || (cfg.modo === 'serial' && 'serial' in navigator)) {
+        const ok = await window.imprimirTicketEscPos(datosVenta);
+        if (ok) return;
+    }
+
+    // Respaldo suave a window.print() si eligieron Navegador, están en celular o falló el cable
+    if (typeof window.aplicarEstilosImpresoraCSS === 'function') {
+        window.aplicarEstilosImpresoraCSS();
+    }
+    if (typeof fallbackPrintFn === 'function') {
+        fallbackPrintFn();
+    } else {
+        window.print();
+    }
+};
+
+window.probarImpresionConfig = function() {
+    window.guardarConfigImpresora();
+    const cfg = window.obtenerConfigImpresora();
+    const demo = {
+        sucursal: typeof sucursalActual !== 'undefined' ? sucursalActual : 'San Martin',
+        fecha: new Date().toLocaleString(),
+        cliente: 'Publico General',
+        items: [
+            { cant: 1, nombre: `Prueba Rollo ${cfg.ancho}mm`, importe: 25.00 },
+            { cant: 2, nombre: 'Producto Largo Para Probar Salto Linea', importe: 50.00 }
+        ],
+        total: 75.00,
+        metodo: 'Efectivo',
+        pagoCon: 100.00,
+        cambio: 25.00,
+        atendio: (typeof usuarioActual !== 'undefined' && usuarioActual?.nombre) ? usuarioActual.nombre : 'Admin'
+    };
+    window.imprimirTicketSistema(demo);
+};
+
+// ====================================================================
+// ⌨️ NAVEGACIÓN CON FLECHAS EN #modalTicket
+// ====================================================================
+(function configurarTecladoModalTicket() {
+    function obtenerModalYBotones() {
+        const modal = document.getElementById('modalTicket');
+        if (!modal || getComputedStyle(modal).display === 'none') return null;
+
+        const botones = Array.from(modal.querySelectorAll('button'))
+            .filter(b => b.offsetParent !== null);
+
+        if (botones.length < 2) return null;
+        return { modal, botones };
+    }
+
+    function resaltarBotonActivo(botones, activo) {
+        botones.forEach(btn => {
+            if (btn === activo) {
+                btn.style.outline = '3px solid #111';
+                btn.style.outlineOffset = '2px';
+                btn.style.transform = 'scale(1.02)';
+            } else {
+                btn.style.outline = 'none';
+                btn.style.transform = 'scale(1)';
+            }
+        });
+    }
+
+    function cerrarModalTicket(modal, btnCerrar) {
+        if (typeof window.cerrarModalTicket === 'function') {
+            window.cerrarModalTicket();
+        } else if (typeof window.cerrarTicket === 'function') {
+            window.cerrarTicket();
+        } else if (btnCerrar) {
+            btnCerrar.click();
+        } else if (modal) {
+            modal.style.display = 'none';
+        }
+    }
+
+    // 1. Al abrirse #modalTicket, enfoca por defecto el primer botón (CERRAR)
+    const modalEl = document.getElementById('modalTicket');
+    if (modalEl) {
+        let estabaAbierto = getComputedStyle(modalEl).display !== 'none';
+        new MutationObserver(() => {
+            const abiertoAhora = getComputedStyle(modalEl).display !== 'none';
+            if (abiertoAhora && !estabaAbierto) {
+                setTimeout(() => {
+                    const ctx = obtenerModalYBotones();
+                    if (!ctx) return;
+                    ctx.botones[0].focus();
+                    resaltarBotonActivo(ctx.botones, ctx.botones[0]);
+                }, 60);
+            }
+            estabaAbierto = abiertoAhora;
+        }).observe(modalEl, { attributes: true, attributeFilter: ['style', 'class'] });
+    }
+
+    // 2. Control de Flechas, Enter y Escape
+    document.addEventListener('keydown', (e) => {
+        const ctx = obtenerModalYBotones();
+        if (!ctx) return;
+
+        const { modal, botones } = ctx;
+        let idx = botones.indexOf(document.activeElement);
+        if (idx === -1) idx = 0;
+
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            const sig = botones[(idx + 1) % botones.length];
+            sig.focus();
+            resaltarBotonActivo(botones, sig);
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            const ant = botones[(idx - 1 + botones.length) % botones.length];
+            ant.focus();
+            resaltarBotonActivo(botones, ant);
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            botones[idx].click();
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            cerrarModalTicket(modal, botones[0]);
+        }
+    }, true);
+})();
+// Inicializar al arrancar la app
+document.addEventListener('DOMContentLoaded', () => {
+    window.cargarUIConfigImpresora();
+});
 
 
 

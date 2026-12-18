@@ -194,36 +194,35 @@ tbody tr { height: auto !important; }
 /* ======================================================= */
 
 @media print {
+    /* Nota: @page no acepta variables CSS var(), por eso el JS actualiza @page aparte */
     @page {
-        margin: 0 !important;
-        padding: 0 !important;
-        size: 58mm auto !important;
+        margin: 0;
     }
 
     html, body {
-        width: 56mm !important;
-        height: auto !important;
+        width: var(--ticket-width, 48mm) !important;
+        max-width: var(--ticket-width, 48mm) !important;
+        height: fit-content !important;
         min-height: 0 !important;
         max-height: none !important;
         margin: 0 !important;
         padding: 0 !important;
         background: #ffffff !important;
-        overflow: hidden !important;
+        overflow: visible !important;
     }
 
-    /* Oculta TODO lo que no sea el ticket, ni hijo del ticket, ni su contenedor directo */
     body *:not(.print-active):not(.print-active *):not(:has(.print-active)),
     .no-print {
         display: none !important;
     }
 
-    /* Limpia márgenes, bordes y sombras de cualquier contenedor padre del ticket */
     body *:has(.print-active) {
         position: static !important;
+        transform: none !important;
         display: block !important;
-        width: 56mm !important;
-        max-width: 56mm !important;
-        height: auto !important;
+        width: var(--ticket-width, 48mm) !important;
+        max-width: var(--ticket-width, 48mm) !important;
+        height: fit-content !important;
         min-height: 0 !important;
         max-height: none !important;
         margin: 0 !important;
@@ -250,17 +249,20 @@ tbody tr { height: auto !important; }
 
     .print-active {
         position: static !important;
+        transform: none !important;
         display: block !important;
-        width: 56mm !important;
-        max-width: 56mm !important;
-        height: auto !important;
+        width: var(--ticket-width, 48mm) !important;
+        max-width: var(--ticket-width, 48mm) !important;
+        height: fit-content !important;
         min-height: 0 !important;
         margin: 0 !important;
-        padding: 1mm 1.5mm 2mm 1.5mm !important;
+        padding: 1mm 1mm 0 1mm !important;
         background: #ffffff !important;
         border: none !important;
         border-radius: 0 !important;
         box-shadow: none !important;
+        page-break-after: avoid !important;
+        break-after: avoid !important;
     }
 
     .print-active table {
