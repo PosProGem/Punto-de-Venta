@@ -5340,21 +5340,33 @@ window.confirmarVenta = async function(cambioFinal = 0) {
         setTxt('ticket_cambio', cambioReal.toFixed(2));
         setTxt('ticket_cajero', usr);
 
-        let efectivoRealACaja = 0;
         let idSesionTurno = (window.sesionCajaActual && window.sesionCajaActual.id) ? window.sesionCajaActual.id : null;
-        if (copiaPagos.length > 0) {
-            copiaPagos.forEach(p => {
-                if ((p.metodo || "").toLowerCase().includes('efectivo')) {
-                    efectivoRealACaja += parseFloat(p.montoAplicado) || 0;
-                }
-            });
-        } else if (metodosStr.toLowerCase().includes('efectivo')) {
-            efectivoRealACaja = tot;
-        }
+let acumEfe = 0, acumTar = 0, acumTrans = 0, acumCred = 0;
 
-        if (efectivoRealACaja > 0 && typeof window.actualizarAcumuladorSesion === 'function') {
-            window.actualizarAcumuladorSesion('venta_efectivo', efectivoRealACaja);
-        }
+if (copiaPagos.length > 0) {
+    copiaPagos.forEach(p => {
+        const m = parseFloat(p.montoAplicado ?? p.monto ?? 0) || 0;
+        if (m <= 0) return;
+        const met = String(p.metodo || '').toLowerCase();
+        if (/tarj|tdc|tdd|debito|débito|clip|terminal/.test(met)) acumTar += m;
+        else if (/transf|spei|deposito|depósito|banco/.test(met)) acumTrans += m;
+        else if (/cr[eé]dito|fiado|cuenta/.test(met)) acumCred += m;
+        else acumEfe += m;
+    });
+} else {
+    const met = String(metodosStr || '').toLowerCase();
+    if (/tarj|tdc|tdd|debito|débito|clip|terminal/.test(met)) acumTar = tot;
+    else if (/transf|spei|deposito|depósito|banco/.test(met)) acumTrans = tot;
+    else if (/cr[eé]dito|fiado|cuenta/.test(met)) acumCred = tot;
+    else acumEfe = tot;
+}
+
+if (typeof window.actualizarAcumuladorSesion === 'function') {
+    if (acumEfe > 0) await window.actualizarAcumuladorSesion('venta_efectivo', acumEfe);
+    if (acumTar > 0) await window.actualizarAcumuladorSesion('venta_tarjeta', acumTar);
+    if (acumTrans > 0) await window.actualizarAcumuladorSesion('venta_transferencia', acumTrans);
+    if (acumCred > 0) await window.actualizarAcumuladorSesion('venta_credito', acumCred);
+}
 
         const nuevaVenta = {
             id: idVentaNueva,
@@ -9590,6 +9602,52 @@ function extraerDatosTicketDOM() {
         mensaje: getTxt('ticket_print_mensaje') || 'Gracias por su Preferencia\nNo fiscal'
     };
 }
+window.extraerDatosHistorialDOM = function() {
+    const getTxt = id => (document.getElementById(id)?.innerText || '').trim();
+    const limpiarMonto = str => parseFloat(String(str || '0').replace(/[^0-9.-]/g, '')) || 0;
+
+    const area = document.getElementById('visor_print_area');
+    const textoArea = area?.innerText || '';
+
+    // 1. Fecha, folio y cliente desde #visor_fecha
+    const rawFecha = getTxt('visor_fecha');
+    const matchCli = textoArea.match(/Cliente:\s*(.+)/i);
+    const cliente = matchCli ? matchCli[1].trim() : 'Publico General';
+
+    // 2. Filas de #visor_items (CAN, DESC, IMP)
+    const items = [];
+    document.querySelectorAll('#visor_items tr').forEach(tr => {
+        const td = tr.querySelectorAll('td');
+        if (td.length >= 3) {
+            items.push({
+                cant: td[0].innerText.trim(),
+                nombre: td[1].innerText.replace(/\s+/g, ' ').trim(),
+                importe: limpiarMonto(td[2].innerText)
+            });
+        }
+    });
+
+    // 3. Sello de venta anulada si está visible
+    const selloAnulado = document.getElementById('visor_sello_anulado');
+    const anulada = selloAnulado ? getComputedStyle(selloAnulado).display !== 'none' : false;
+
+    const detallesBase = 'COPIA DE TICKET';
+    const detalles = anulada ? `${detallesBase} - ANULADA` : detallesBase;
+
+    return {
+        sucursal: getTxt('visor_print_nombre') || (typeof sucursalActual !== 'undefined' ? sucursalActual : 'MI NEGOCIO'),
+        detalles,
+        fecha: rawFecha.replace(/\n+/g, ' | '),
+        cliente,
+        items,
+        total: limpiarMonto(getTxt('visor_total')),
+        metodo: getTxt('visor_metodo') || 'Efectivo',
+        pagoCon: limpiarMonto(getTxt('visor_pagado')),
+        cambio: limpiarMonto(getTxt('visor_cambio')),
+        atendio: getTxt('visor_cajero'),
+        mensaje: anulada ? 'COMPROBANTE ANULADO' : 'Copia de ticket\nNo fiscal'
+    };
+};
 
 // Reemplazo directo de tu imprimirTicket original
 window.imprimirTicket = async function(divId) {
@@ -9621,6 +9679,13 @@ window.imprimirTicket = async function(divId) {
         const datos = extraerDatosTicketDOM();
         await window.imprimirTicketSistema(datos, imprimirPorNavegador);
         cerrarModalAlTerminar();
+        return;
+    }
+
+    // Copia de ticket desde Historial (NO cierra #modalVisor)
+    if (divId === 'visor_print_area' && typeof window.imprimirTicketSistema === 'function') {
+        const datos = window.extraerDatosHistorialDOM();
+        await window.imprimirTicketSistema(datos, imprimirPorNavegador);
         return;
     }
 
@@ -14185,21 +14250,32 @@ window.actualizarAcumuladorSesion = async function(tipo, monto_operacion) {
 
     let t = String(tipo).toLowerCase().trim();
 
-    // 2. Operación matemática estricta
-    if (t.includes('venta_efectivo')) vEfe += cant;
-    else if (t.includes('anulacion_venta_efectivo') || t.includes('anulacion_efectivo')) vEfe = Math.max(0, vEfe - cant);
-    else if (t.includes('ingreso') || t.includes('entrada')) ing += cant;
-    else if (t.includes('retiro') || t.includes('gasto')) gas += cant;
-    else if (t.includes('compra_efectivo')) comp += cant;
-
+    // 2. Operación matemática estricta (anulaciones PRIMERO para evitar falsos positivos)
+    if (t.includes('anulacion_venta_efectivo') || t.includes('anulacion_efectivo')) {
+        vEfe = Math.max(0, vEfe - cant);
+    } else if (t.includes('venta_efectivo')) {
+        vEfe += cant;
+    } else if (t.includes('ingreso') || t.includes('entrada')) {
+        ing += cant;
+    } else if (t.includes('retiro') || t.includes('gasto')) {
+        gas += cant;
+    } else if (t.includes('compra_efectivo')) {
+        comp += cant;
+    }
     // Métodos digitales y sus anulaciones
-    else if (t.includes('anulacion_tarjeta')) vTar = Math.max(0, vTar - cant);
-    else if (t.includes('tarjeta')) vTar += cant;
-    else if (t.includes('anulacion_transferencia')) vTrans = Math.max(0, vTrans - cant);
-    else if (t.includes('transferencia')) vTrans += cant;
-    else if (t.includes('anulacion_credito') || t.includes('anulacion_crédito')) vCred = Math.max(0, vCred - cant);
-    else if (t.includes('credito') || t.includes('crédito')) vCred += cant;
-
+    else if (t.includes('anulacion_tarjeta')) {
+        vTar = Math.max(0, vTar - cant);
+    } else if (t.includes('tarjeta')) {
+        vTar += cant;
+    } else if (t.includes('anulacion_transferencia')) {
+        vTrans = Math.max(0, vTrans - cant);
+    } else if (t.includes('transferencia')) {
+        vTrans += cant;
+    } else if (t.includes('anulacion_credito') || t.includes('anulacion_crédito')) {
+        vCred = Math.max(0, vCred - cant);
+    } else if (t.includes('credito') || t.includes('crédito')) {
+        vCred += cant;
+    }
     let esperado = parseFloat((fondo + vEfe + ing - gas - comp).toFixed(2));
 
     // 3. Guardado en memoria y localStorage
@@ -19516,8 +19592,1039 @@ document.addEventListener('DOMContentLoaded', () => {
     window.cargarUIConfigImpresora();
 });
 
+// Inicia Bloque de Cortes de caja
+window.CLAVE_MODO_CORTE = 'pos_modo_corte_preferido';
+window.modoCorteActual = localStorage.getItem(window.CLAVE_MODO_CORTE) || 'rapido';
+window.sesionCorteEnCurso = null;
 
+const DENOMINACIONES_MXN = [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
 
+window.calcularEsperadoSesion = function(s) {
+    if (!s) return 0;
+    const inicial = parseFloat(s.monto_inicial) || 0;
+    const ventasEf = parseFloat(s.total_ventas_efectivo) || 0;
+    const ingresos = parseFloat(s.total_ingresos) || 0;
+    const comprasEf = parseFloat(s.total_compras_efectivo) || 0;
+    const gastos = parseFloat(s.total_gastos) || 0;
+    return parseFloat((inicial + ventasEf + ingresos - comprasEf - gastos).toFixed(2));
+};
+
+window.construirGridCalcRapido = function() {
+    const grid = document.getElementById('rapido_grid_denominaciones');
+    if (!grid) return;
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    grid.innerHTML = denoms.map((d, idx) => {
+        const id = `rdenom_${String(d).replace('.', '_')}`;
+        const label = d >= 20 ? `💵 $${d}` : `🪙 $${d}`;
+        return `
+            <div style="display:flex; align-items:center; justify-content:space-between; background:#fff; padding:5px 8px; border-radius:6px; border:1px solid #e5e5e5;">
+                <span style="font-weight:bold; font-size:12px;">${label}</span>
+                <input type="number" id="${id}" min="0" step="1" placeholder="0"
+                    oninput="recalcularCalcRapido()"
+                    onkeydown="saltarDenominacionRapido(event, ${idx})"
+                    style="width:58px; padding:4px; text-align:center; border:1px solid #ccc; border-radius:4px;">
+            </div>
+        `;
+    }).join('');
+};
+
+window.saltarDenominacionRapido = function(e, idx) {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    const siguiente = denoms[idx + 1];
+    if (siguiente !== undefined) {
+        const elSig = document.getElementById(`rdenom_${String(siguiente).replace('.', '_')}`);
+        if (elSig) { elSig.focus(); elSig.select(); }
+    } else {
+        window.aplicarCalcRapido();
+    }
+};
+
+window.toggleCalcRapido = function() {
+    const panel = document.getElementById('rapido_calc_panel');
+    const btn = document.getElementById('btn_toggle_calc_rapido');
+    if (!panel) return;
+    const abrir = panel.style.display === 'none';
+    if (abrir) {
+        if (!document.getElementById('rapido_grid_denominaciones')?.children.length) {
+            window.construirGridCalcRapido();
+        }
+        panel.style.display = 'block';
+        if (btn) btn.innerText = '✖ Ocultar calculadora';
+        const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+        const primero = document.getElementById(`rdenom_${String(denoms[0]).replace('.', '_')}`);
+        if (primero) setTimeout(() => primero.focus(), 50);
+    } else {
+        panel.style.display = 'none';
+        if (btn) btn.innerText = '🧮 Contar billetes';
+    }
+};
+
+window.recalcularCalcRapido = function() {
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    let total = 0;
+    denoms.forEach(d => {
+        const el = document.getElementById(`rdenom_${String(d).replace('.', '_')}`);
+        const cant = parseInt(el?.value, 10) || 0;
+        if (cant > 0) total += cant * d;
+    });
+    const elTotal = document.getElementById('rapido_calc_total');
+    if (elTotal) elTotal.innerText = total.toFixed(2);
+    return parseFloat(total.toFixed(2));
+};
+
+window.limpiarCalcRapido = function() {
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    denoms.forEach(d => {
+        const el = document.getElementById(`rdenom_${String(d).replace('.', '_')}`);
+        if (el) el.value = '';
+    });
+    window.recalcularCalcRapido();
+};
+
+window.aplicarCalcRapido = function() {
+    const total = window.recalcularCalcRapido();
+    const input = document.getElementById('rapido_contado');
+    if (input) input.value = total.toFixed(2);
+    if (typeof window.recalcularResultadoRapido === 'function') window.recalcularResultadoRapido();
+    const panel = document.getElementById('rapido_calc_panel');
+    const btn = document.getElementById('btn_toggle_calc_rapido');
+    if (panel) panel.style.display = 'none';
+    if (btn) btn.innerText = '🧮 Contar billetes';
+};
+
+window.obtenerArqueoDenominaciones = function() {
+    const detalle = {};
+    let total = 0;
+    DENOMINACIONES_MXN.forEach(d => {
+        const el = document.getElementById(`denom_${String(d).replace('.', '_')}`);
+        const cant = parseInt(el?.value, 10) || 0;
+        if (cant > 0) {
+            detalle[String(d)] = cant;
+            total += cant * d;
+        }
+    });
+    return { detalle, total: parseFloat(total.toFixed(2)) };
+};
+
+window.recalcularTotalCiego = function() {
+    const { total } = window.obtenerArqueoDenominaciones();
+    const el = document.getElementById('ciego_total');
+    if (el) el.innerText = total.toFixed(2);
+};
+
+window.recalcularResultadoRapido = function() {
+    const s = window.sesionCorteEnCurso;
+    const esperado = window.calcularEsperadoSesion(s);
+    const val = parseFloat(document.getElementById('rapido_contado')?.value);
+    const box = document.getElementById('rapido_resultado');
+    if (!box) return;
+
+    if (isNaN(val)) {
+        box.style.background = '#f1f3f5';
+        box.style.color = '#333';
+        box.innerText = 'Ingresa el monto contado';
+        return;
+    }
+
+    const diff = parseFloat((val - esperado).toFixed(2));
+    if (Math.abs(diff) < 0.01) {
+        box.style.background = '#d1e7dd';
+        box.style.color = '#0f5132';
+        box.innerText = '✅ CUADRADO ($0.00)';
+    } else if (diff < 0) {
+        box.style.background = '#f8d7da';
+        box.style.color = '#842029';
+        box.innerText = `❌ FALTA $${Math.abs(diff).toFixed(2)}`;
+    } else {
+        box.style.background = '#fff3cd';
+        box.style.color = '#664d03';
+        box.innerText = `⚠️ SOBRA $${diff.toFixed(2)}`;
+    }
+};
+
+window.cambiarModoCorte = function(modo) {
+    window.modoCorteActual = modo;
+    localStorage.setItem(window.CLAVE_MODO_CORTE, modo);
+
+    ['rapido', 'ciego', 'guiado'].forEach(m => {
+        const panel = document.getElementById(`panel_corte_${m}`);
+        const tab = document.getElementById(`tab_modo_${m}`);
+        if (panel) panel.style.display = (m === modo) ? 'block' : 'none';
+        if (tab) tab.style.background = (m === modo) ? 'var(--p)' : '#666';
+    });
+
+    if (modo === 'guiado') window.irPasoGuiado(1);
+    if (modo === 'ciego') window.recalcularTotalCiego();
+    if (modo === 'rapido') window.recalcularResultadoRapido();
+};
+
+window.irPasoGuiado = function(paso) {
+    [1, 2, 3].forEach(n => {
+        const el = document.getElementById(`guiado_paso_${n}`);
+        if (el) el.style.display = (n === paso) ? 'block' : 'none';
+    });
+
+    const s = window.sesionCorteEnCurso;
+    if (!s) return;
+
+    if (paso === 1) {
+        const info = document.getElementById('guiado_info_retiros');
+        if (info) {
+            info.innerHTML =
+                `Gastos registrados: <b>$${(parseFloat(s.total_gastos) || 0).toFixed(2)}</b><br>` +
+                `Compras en efectivo: <b>$${(parseFloat(s.total_compras_efectivo) || 0).toFixed(2)}</b><br>` +
+                `Ingresos extra: <b>$${(parseFloat(s.total_ingresos) || 0).toFixed(2)}</b>`;
+        }
+    } else if (paso === 3) {
+        const esperado = window.calcularEsperadoSesion(s);
+        const contado = parseFloat(document.getElementById('guiado_contado')?.value) || 0;
+        const diff = parseFloat((contado - esperado).toFixed(2));
+        const estadoTxt = Math.abs(diff) < 0.01 ? '✅ CUADRADO' : (diff < 0 ? `❌ FALTA $${Math.abs(diff).toFixed(2)}` : `⚠️ SOBRA $${diff.toFixed(2)}`);
+        const res = document.getElementById('guiado_resumen_final');
+        if (res) {
+            res.innerHTML =
+                `Efectivo esperado: <b>$${esperado.toFixed(2)}</b><br>` +
+                `Efectivo contado: <b>$${contado.toFixed(2)}</b><br>` +
+                `Resultado: <b>${estadoTxt}</b><br>` +
+                `<hr style="margin:6px 0;">` +
+                `Tarjetas: $${(parseFloat(s.total_tarjetas) || 0).toFixed(2)} | ` +
+                `Transf.: $${(parseFloat(s.total_transferencias) || 0).toFixed(2)} | ` +
+                `Créditos: $${(parseFloat(s.total_creditos) || 0).toFixed(2)}`;
+        }
+    }
+};
+
+window.abrirModalCorteModos = function(sesionExterna = null) {
+    const s = sesionExterna || window.sesionCajaActual;
+    if (!s) {
+        alert('⚠️ No hay una sesión de caja abierta.');
+        return;
+    }
+    window.sesionCorteEnCurso = s;
+
+    window.fondoInicialOriginalCorte = parseFloat(s.monto_inicial) || 0;
+    window.fondoInicialCorregido = false;
+
+    const calcPanel = document.getElementById('rapido_calc_panel');
+if (calcPanel) calcPanel.style.display = 'none';
+const btnCalc = document.getElementById('btn_toggle_calc_rapido');
+if (btnCalc) btnCalc.innerText = '🧮 Contar billetes';
+window.construirGridCalcRapido();
+
+    const avisoFondo = document.getElementById('corte_fondo_anterior_aviso');
+    if (avisoFondo) {
+        avisoFondo.style.display = 'none';
+        avisoFondo.innerText = '';
+    }
+
+    document.getElementById('corte_sucursal').innerText = s.sucursal || (typeof sucursalActual !== 'undefined' ? sucursalActual : '');
+    document.getElementById('corte_cajero').innerText = s.cajero || (typeof usuarioActual !== 'undefined' ? usuarioActual : '');
+    document.getElementById('corte_fondo').innerText = (parseFloat(s.monto_inicial) || 0).toFixed(2);
+
+    const esperado = window.calcularEsperadoSesion(s);
+    document.getElementById('rapido_esperado').innerText = esperado.toFixed(2);
+    document.getElementById('rapido_contado').value = '';
+    document.getElementById('guiado_contado').value = '';
+
+    const boxDesglose = document.getElementById('corte_desglose_detalle');
+    if (boxDesglose) boxDesglose.innerHTML = '';
+
+    document.getElementById('rapido_resumen_extra').innerHTML =
+        `Ventas efectivo: $${(parseFloat(s.total_ventas_efectivo) || 0).toFixed(2)}<br>` +
+        `Ingresos extra: $${(parseFloat(s.total_ingresos) || 0).toFixed(2)}<br>` +
+        `Gastos/retiros: -$${(parseFloat(s.total_gastos) || 0).toFixed(2)}<br>` +
+        `Compras efectivo: -$${(parseFloat(s.total_compras_efectivo) || 0).toFixed(2)}<br>` +
+        `Tarjetas: $${(parseFloat(s.total_tarjetas) || 0).toFixed(2)}<br>` +
+        `Transferencias: $${(parseFloat(s.total_transferencias) || 0).toFixed(2)}<br>` +
+        `Créditos: $${(parseFloat(s.total_creditos) || 0).toFixed(2)}`;
+
+    let arq = s.arqueo_json;
+    if (typeof arq === 'string') {
+        try { arq = JSON.parse(arq); } catch (_) { arq = null; }
+    }
+    const origNum = arq ? parseFloat(arq.fondo_inicial_original) : NaN;
+    if (arq && !isNaN(origNum)) {
+        window.fondoInicialOriginalCorte = origNum;
+        window.fondoInicialCorregido = true;
+        if (avisoFondo) {
+            avisoFondo.style.display = 'block';
+            avisoFondo.innerText = `⚠️ Corregido por ${arq.fondo_corregido_por || 'Admin'}: antes $${origNum.toFixed(2)}`;
+        }
+    } else if (s.notas && s.notas.includes('[Fondo inicial corregido')) {
+        const match = s.notas.match(/\[Fondo inicial corregido.*?\]/);
+        if (match && avisoFondo) {
+            avisoFondo.style.display = 'block';
+            avisoFondo.innerText = `⚠️ ${match[0].replace(/[\[\]]/g, '')}`;
+        }
+    }
+
+    const txtNotas = document.getElementById('corte_notas');
+    if (txtNotas) txtNotas.value = s.notas || '';
+
+    if (typeof window.construirGridDenominaciones === 'function') {
+    window.construirGridDenominaciones();
+}
+if (typeof window.construirGridCalcRapido === 'function') {
+    window.construirGridCalcRapido();
+}
+
+    window.construirGridDenominaciones();
+    window.cambiarModoCorte(window.modoCorteActual || 'rapido');
+
+    document.getElementById('modalCorteModos').style.display = 'block';
+};
+
+window.cerrarModalCorteModos = function() {
+    const m = document.getElementById('modalCorteModos');
+    if (m) m.style.display = 'none';
+};
+
+window.guardarCorteDeCaja = async function() {
+    const s = window.sesionCorteEnCurso;
+    if (!s) return;
+
+    const modo = window.modoCorteActual || 'rapido';
+    const esperado = window.calcularEsperadoSesion(s);
+    let contado = 0;
+    let arqueoJson = null;
+
+    if (modo === 'rapido') {
+        const val = parseFloat(document.getElementById('rapido_contado')?.value);
+        if (isNaN(val)) return alert('⚠️ Ingresa el efectivo contado.');
+        contado = val;
+    } else if (modo === 'ciego') {
+        const arq = window.obtenerArqueoDenominaciones();
+        contado = arq.total;
+        arqueoJson = { denominaciones: arq.detalle };
+    } else if (modo === 'guiado') {
+        const val = parseFloat(document.getElementById('guiado_contado')?.value);
+        if (isNaN(val)) return alert('⚠️ Ingresa el efectivo contado en el Paso 2.');
+        contado = val;
+    }
+
+    if (window.fondoInicialCorregido) {
+        arqueoJson = {
+            ...(arqueoJson || {}),
+            fondo_inicial_original: window.fondoInicialOriginalCorte,
+            fondo_inicial_corregido: parseFloat(s.monto_inicial) || 0
+        };
+    }
+
+    contado = parseFloat(contado.toFixed(2));
+    const diferencia = parseFloat((contado - esperado).toFixed(2));
+    const notas = (document.getElementById('corte_notas')?.value || '').trim();
+    const cerradaPor = (typeof usuarioActual !== 'undefined' && usuarioActual) ? usuarioActual : (s.cajero || 'Admin');
+    const fechaCierreIso = new Date().toISOString();
+
+    const reporteTexto = [
+        `CORTE DE CAJA (${modo.toUpperCase()})`,
+        `Sucursal: ${s.sucursal || ''}`,
+        `Cajero: ${s.cajero || ''}`,
+        `Cerrada por: ${cerradaPor}`,
+        `Cierre: ${new Date().toLocaleString()}`,
+        `--------------------------------`,
+        `Fondo inicial:   $${(parseFloat(s.monto_inicial) || 0).toFixed(2)}`,
+        window.fondoInicialCorregido ? `(Original: $${window.fondoInicialOriginalCorte.toFixed(2)})` : '',
+        `Ventas efectivo: $${(parseFloat(s.total_ventas_efectivo) || 0).toFixed(2)}`,
+        `Ingresos extra:  $${(parseFloat(s.total_ingresos) || 0).toFixed(2)}`,
+        `Compras efec.:  -$${(parseFloat(s.total_compras_efectivo) || 0).toFixed(2)}`,
+        `Gastos/retiros: -$${(parseFloat(s.total_gastos) || 0).toFixed(2)}`,
+        `--------------------------------`,
+        `ESPERADO:        $${esperado.toFixed(2)}`,
+        `CONTADO:         $${contado.toFixed(2)}`,
+        `DIFERENCIA:      $${diferencia.toFixed(2)}`,
+        `--------------------------------`,
+        `Tarjetas:        $${(parseFloat(s.total_tarjetas) || 0).toFixed(2)}`,
+        `Transferencias:  $${(parseFloat(s.total_transferencias) || 0).toFixed(2)}`,
+        `Créditos:        $${(parseFloat(s.total_creditos) || 0).toFixed(2)}`,
+        notas ? `Notas: ${notas}` : ''
+    ].filter(Boolean).join('\n');
+
+    const payloadPB = {
+        estado: 'cerrada',
+        fecha_cierre: fechaCierreIso,
+        monto_inicial: parseFloat(s.monto_inicial) || 0,
+        efectivo_esperado: esperado,
+        efectivo_contado: contado,
+        diferencia_caja: diferencia,
+        reporte_detallado: reporteTexto,
+        cerrada_por: cerradaPor,
+        modo_corte: modo,
+        notas: notas,
+        arqueo_json: arqueoJson
+    };
+
+    const btn = document.getElementById('btn_confirmar_corte_modos');
+    if (btn) { btn.disabled = true; btn.innerText = '⏳ GUARDANDO...'; }
+
+    try {
+        if (typeof pb !== 'undefined' && navigator.onLine && s.id) {
+            await pb.collection('cajas_sesiones').update(s.id, payloadPB, { requestKey: null });
+        }
+
+        if (window.sesionCajaActual && window.sesionCajaActual.id === s.id) {
+            window.sesionCajaActual = null;
+        }
+
+        window.cerrarModalCorteModos();
+
+        if (typeof window.imprimirTicketSistema === 'function') {
+            await window.imprimirTicketSistema({
+                sucursal: s.sucursal || 'MI NEGOCIO',
+                detalles: `CORTE DE CAJA (${modo.toUpperCase()})`,
+                fecha: new Date().toLocaleString(),
+                cliente: `Cajero: ${s.cajero || ''}`,
+                items: [
+                    { cant: '', nombre: 'Esperado', importe: esperado },
+                    { cant: '', nombre: 'Contado', importe: contado },
+                    { cant: '', nombre: 'Diferencia', importe: diferencia }
+                ],
+                total: contado,
+                metodo: `Cerrado por: ${cerradaPor}`,
+                pagoCon: esperado,
+                cambio: diferencia,
+                atendio: cerradaPor,
+                mensaje: notas || 'Corte guardado'
+            }, () => alert(reporteTexto));
+        } else {
+            alert(reporteTexto);
+        }
+    } catch (e) {
+        console.error('❌ Error al guardar corte:', e);
+        alert('⚠️ No se pudo cerrar la caja en el servidor. Revisa tu conexión.');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerText = '✅ CERRAR E IMPRIMIR CORTE'; }
+    }
+};
+
+window._cacheCortesAdmin = [];
+window._cacheAbiertasAdmin = [];
+
+window.obtenerNegocioIdAdmin = function() {
+    return (typeof pb !== 'undefined' && pb.authStore && pb.authStore.model && pb.authStore.model.negocio_id)
+        ? pb.authStore.model.negocio_id
+        : (localStorage.getItem('pos_negocio_id_saas') || '');
+};
+
+window.abrirModalAdminCajas = function() {
+    const hoy = new Date().toISOString().split('T')[0];
+    const hace7 = new Date(Date.now() - 6 * 86400000).toISOString().split('T')[0];
+
+    ['adm_hist_desde', 'adm_ana_desde'].forEach(id => { const el = document.getElementById(id); if (el && !el.value) el.value = hace7; });
+    ['adm_hist_hasta', 'adm_ana_hasta'].forEach(id => { const el = document.getElementById(id); if (el && !el.value) el.value = hoy; });
+
+    document.getElementById('modalAdminCajas').style.display = 'block';
+    window.cambiarTabAdminCajas('abiertas');
+};
+
+window.cerrarModalAdminCajas = function() {
+    const m = document.getElementById('modalAdminCajas');
+    if (m) m.style.display = 'none';
+};
+
+window.cambiarTabAdminCajas = function(tab) {
+    ['abiertas', 'historial', 'analisis'].forEach(t => {
+        const panel = document.getElementById(`adm_panel_${t}`);
+        const btn = document.getElementById(`adm_tab_${t}`);
+        if (panel) panel.style.display = (t === tab) ? 'block' : 'none';
+        if (btn) btn.style.background = (t === tab) ? 'var(--p)' : '#666';
+    });
+
+    if (tab === 'abiertas') window.cargarCajasAbiertasAdmin();
+    if (tab === 'historial') window.cargarHistorialCortesAdmin();
+    if (tab === 'analisis') window.cargarAnalisisCortesAdmin();
+};
+
+window.cargarCajasAbiertasAdmin = async function() {
+    const grid = document.getElementById('adm_grid_abiertas');
+    if (!grid) return;
+    if (typeof pb === 'undefined' || !navigator.onLine) {
+        grid.innerHTML = '<div style="color:#b02a37;">⚠️ Sin conexión al servidor.</div>';
+        return;
+    }
+
+    grid.innerHTML = '<div style="color:#777;">⏳ Cargando cajas abiertas...</div>';
+    try {
+        const nid = window.obtenerNegocioIdAdmin();
+        const filtro = nid ? `negocio_id = "${nid}" && estado = "abierta"` : `estado = "abierta"`;
+        const lista = await pb.collection('cajas_sesiones').getFullList({
+            filter: filtro,
+            sort: '-fecha_apertura',
+            requestKey: null
+        });
+        window._cacheAbiertasAdmin = lista;
+
+        if (!lista.length) {
+            grid.innerHTML = '<div style="color:#0f5132; background:#d1e7dd; padding:12px; border-radius:8px;">✅ No hay cajas abiertas en este momento.</div>';
+            return;
+        }
+
+        grid.innerHTML = lista.map((s, idx) => {
+            const esperado = (typeof window.calcularEsperadoSesion === 'function')
+                ? window.calcularEsperadoSesion(s)
+                : ((parseFloat(s.monto_inicial) || 0) + (parseFloat(s.total_ventas_efectivo) || 0) + (parseFloat(s.total_ingresos) || 0) - (parseFloat(s.total_compras_efectivo) || 0) - (parseFloat(s.total_gastos) || 0));
+            const apertura = s.fecha_apertura ? new Date(s.fecha_apertura).toLocaleString() : '-';
+            return `
+                <div style="border:1px solid #dee2e6; border-radius:10px; padding:14px; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,0.05);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                        <b style="font-size:15px;">🟢 ${s.sucursal || 'Sucursal'}</b>
+                        <span style="font-size:11px; background:#d1e7dd; color:#0f5132; padding:2px 8px; border-radius:10px; font-weight:bold;">ABIERTA</span>
+                    </div>
+                    <div style="font-size:13px; color:#444; line-height:1.5; margin-bottom:10px;">
+                        Cajero: <b>${s.cajero || '-'}</b><br>
+                        Apertura: ${apertura}<br>
+                        Fondo: $${(parseFloat(s.monto_inicial) || 0).toFixed(2)}<br>
+                        Efectivo estimado: <b style="color:#0b5ed7;">$${esperado.toFixed(2)}</b><br>
+                        <span style="font-size:12px; color:#666;">
+                            Tarj: $${(parseFloat(s.total_tarjetas) || 0).toFixed(2)} |
+                            Transf: $${(parseFloat(s.total_transferencias) || 0).toFixed(2)} |
+                            Créd: $${(parseFloat(s.total_creditos) || 0).toFixed(2)}
+                        </span>
+                    </div>
+                    <button type="button" class="btn-final" style="margin:0; padding:8px; font-size:13px; width:100%;" onclick="cerrarCajaRemotaAdmin(${idx})">
+                        🔒 Hacer corte y cerrar
+                    </button>
+                </div>
+            `;
+        }).join('');
+    } catch (e) {
+        console.error('❌ Error cargando cajas abiertas:', e);
+        grid.innerHTML = '<div style="color:#b02a37;">⚠️ Error al consultar PocketBase.</div>';
+    }
+};
+
+window.cerrarCajaRemotaAdmin = function(idx) {
+    const s = window._cacheAbiertasAdmin[idx];
+    if (!s) return;
+    if (typeof window.abrirModalCorteModos === 'function') {
+        window.abrirModalCorteModos(s);
+    } else {
+        alert('⚠️ Primero agrega el modal de corte (bloque 1).');
+    }
+};
+
+window.cargarHistorialCortesAdmin = async function() {
+    const tbody = document.getElementById('adm_tbody_historial');
+    if (!tbody) return;
+    if (typeof pb === 'undefined' || !navigator.onLine) {
+        tbody.innerHTML = '<tr><td colspan="7" style="padding:12px; color:#b02a37; text-align:center;">⚠️ Sin conexión al servidor.</td></tr>';
+        return;
+    }
+
+    tbody.innerHTML = '<tr><td colspan="7" style="padding:12px; color:#777; text-align:center;">⏳ Consultando historial...</td></tr>';
+    try {
+        const nid = window.obtenerNegocioIdAdmin();
+        const desde = document.getElementById('adm_hist_desde')?.value;
+        const hasta = document.getElementById('adm_hist_hasta')?.value;
+        const sucF = (document.getElementById('adm_hist_sucursal')?.value || '').trim().toLowerCase();
+        const cajF = (document.getElementById('adm_hist_cajero')?.value || '').trim().toLowerCase();
+        const estF = document.getElementById('adm_hist_estado')?.value || 'todos';
+
+        let partes = ['estado = "cerrada"'];
+        if (nid) partes.push(`negocio_id = "${nid}"`);
+        if (desde) partes.push(`fecha_cierre >= "${desde} 00:00:00"`);
+        if (hasta) partes.push(`fecha_cierre <= "${hasta} 23:59:59"`);
+
+        const lista = await pb.collection('cajas_sesiones').getFullList({
+            filter: partes.join(' && '),
+            sort: '-fecha_cierre',
+            requestKey: null
+        });
+
+        const filtrada = lista.filter(s => {
+            if (sucF && !(s.sucursal || '').toLowerCase().includes(sucF)) return false;
+            if (cajF && !(s.cajero || '').toLowerCase().includes(cajF)) return false;
+            const diff = parseFloat(s.diferencia_caja) || 0;
+            if (estF === 'cuadrado' && Math.abs(diff) >= 0.01) return false;
+            if (estF === 'faltante' && diff >= -0.01) return false;
+            if (estF === 'sobrante' && diff <= 0.01) return false;
+            return true;
+        });
+
+        window._cacheCortesAdmin = filtrada;
+        if (!filtrada.length) {
+            tbody.innerHTML = '<tr><td colspan="7" style="padding:12px; color:#777; text-align:center;">No se encontraron cortes con esos filtros.</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = filtrada.map((s, idx) => {
+            const diff = parseFloat(s.diferencia_caja) || 0;
+            const colorDiff = Math.abs(diff) < 0.01 ? '#0f5132' : (diff < 0 ? '#842029' : '#664d03');
+            const fechaTxt = s.fecha_cierre ? new Date(s.fecha_cierre).toLocaleString() : '-';
+            return `
+                <tr style="border-bottom:1px solid #eee;">
+                    <td style="padding:8px;">${fechaTxt}</td>
+                    <td style="padding:8px;">${s.sucursal || '-'}</td>
+                    <td style="padding:8px;">${s.cajero || '-'}</td>
+                    <td style="padding:8px; text-align:right;">$${(parseFloat(s.efectivo_esperado) || 0).toFixed(2)}</td>
+                    <td style="padding:8px; text-align:right;">$${(parseFloat(s.efectivo_contado) || 0).toFixed(2)}</td>
+                    <td style="padding:8px; text-align:right; font-weight:bold; color:${colorDiff};">$${diff.toFixed(2)}</td>
+                    <td style="padding:8px; text-align:center; white-space:nowrap;">
+                        <button type="button" onclick="verDetalleCorteAdmin(${idx})" style="padding:4px 8px; cursor:pointer; border:1px solid #ccc; border-radius:4px; background:#fff;">👁️</button>
+                        <button type="button" onclick="reimprimirCorteAdmin(${idx})" style="padding:4px 8px; cursor:pointer; border:1px solid #0b5ed7; border-radius:4px; background:#eef6ff;">🖨️</button>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+    } catch (e) {
+        console.error('❌ Error historial cortes:', e);
+        tbody.innerHTML = '<tr><td colspan="7" style="padding:12px; color:#b02a37; text-align:center;">⚠️ Error al consultar PocketBase.</td></tr>';
+    }
+};
+
+window.verDetalleCorteAdmin = function(idx) {
+    const s = window._cacheCortesAdmin[idx];
+    if (!s) return;
+    alert(s.reporte_detallado || `Sucursal: ${s.sucursal}\nCajero: ${s.cajero}\nCerrada por: ${s.cerrada_por || '-'}\nModo: ${s.modo_corte || '-'}\nEsperado: $${(parseFloat(s.efectivo_esperado) || 0).toFixed(2)}\nContado: $${(parseFloat(s.efectivo_contado) || 0).toFixed(2)}\nDiferencia: $${(parseFloat(s.diferencia_caja) || 0).toFixed(2)}\nNotas: ${s.notas || 'Sin notas'}`);
+};
+
+window.reimprimirCorteAdmin = async function(idx) {
+    const s = window._cacheCortesAdmin[idx];
+    if (!s) return;
+    if (typeof window.imprimirTicketSistema === 'function') {
+        await window.imprimirTicketSistema({
+            sucursal: s.sucursal || 'MI NEGOCIO',
+            detalles: `REIMPRESIÓN CORTE (${(s.modo_corte || 'GRAL').toUpperCase()})`,
+            fecha: s.fecha_cierre ? new Date(s.fecha_cierre).toLocaleString() : new Date().toLocaleString(),
+            cliente: `Cajero: ${s.cajero || ''}`,
+            items: [
+                { cant: '', nombre: 'Esperado', importe: parseFloat(s.efectivo_esperado) || 0 },
+                { cant: '', nombre: 'Contado', importe: parseFloat(s.efectivo_contado) || 0 },
+                { cant: '', nombre: 'Diferencia', importe: parseFloat(s.diferencia_caja) || 0 }
+            ],
+            total: parseFloat(s.efectivo_contado) || 0,
+            metodo: `Cerró: ${s.cerrada_por || s.cajero || 'Admin'}`,
+            pagoCon: parseFloat(s.efectivo_esperado) || 0,
+            cambio: parseFloat(s.diferencia_caja) || 0,
+            atendio: s.cerrada_por || 'Admin',
+            mensaje: s.notas || 'Copia de corte'
+        }, () => window.verDetalleCorteAdmin(idx));
+    } else {
+        window.verDetalleCorteAdmin(idx);
+    }
+};
+
+window.cargarAnalisisCortesAdmin = async function() {
+    const kpis = document.getElementById('adm_ana_kpis');
+    const cajerosBox = document.getElementById('adm_ana_cajeros');
+    const alertasBox = document.getElementById('adm_ana_alertas');
+    if (!kpis || !cajerosBox || !alertasBox) return;
+
+    if (typeof pb === 'undefined' || !navigator.onLine) {
+        kpis.innerHTML = '<div style="color:#b02a37;">⚠️ Sin conexión al servidor.</div>';
+        return;
+    }
+
+    try {
+        const nid = window.obtenerNegocioIdAdmin();
+        const desde = document.getElementById('adm_ana_desde')?.value;
+        const hasta = document.getElementById('adm_ana_hasta')?.value;
+        const umbral = parseFloat(document.getElementById('adm_ana_umbral')?.value) || 50;
+
+        let partes = ['estado = "cerrada"'];
+        if (nid) partes.push(`negocio_id = "${nid}"`);
+        if (desde) partes.push(`fecha_cierre >= "${desde} 00:00:00"`);
+        if (hasta) partes.push(`fecha_cierre <= "${hasta} 23:59:59"`);
+
+        const lista = await pb.collection('cajas_sesiones').getFullList({
+            filter: partes.join(' && '),
+            sort: '-fecha_cierre',
+            requestKey: null
+        });
+
+        let totEf = 0, totTar = 0, totTra = 0, totCre = 0, totDiff = 0;
+        const porCajero = {};
+        const alertas = [];
+
+        lista.forEach(s => {
+            totEf += parseFloat(s.total_ventas_efectivo) || 0;
+            totTar += parseFloat(s.total_tarjetas) || 0;
+            totTra += parseFloat(s.total_transferencias) || 0;
+            totCre += parseFloat(s.total_creditos) || 0;
+            const d = parseFloat(s.diferencia_caja) || 0;
+            totDiff += d;
+
+            const caj = s.cajero || 'Sin cajero';
+            if (!porCajero[caj]) porCajero[caj] = { cortes: 0, diffAcum: 0, faltantes: 0 };
+            porCajero[caj].cortes += 1;
+            porCajero[caj].diffAcum += d;
+            if (d < -0.01) porCajero[caj].faltantes += 1;
+
+            if (Math.abs(d) >= umbral) {
+                alertas.push(`• <b>${caj}</b> (${s.sucursal || '-'}, ${s.fecha_cierre ? new Date(s.fecha_cierre).toLocaleDateString() : '-'}): diferencia de <b>$${d.toFixed(2)}</b>`);
+            }
+        });
+
+        const totalVentas = totEf + totTar + totTra + totCre;
+        kpis.innerHTML = `
+            <div style="background:#eef6ff; padding:12px; border-radius:8px;">
+                <div style="font-size:12px; color:#555;">Venta total (${lista.length} cortes)</div>
+                <div style="font-size:20px; font-weight:900; color:#0b5ed7;">$${totalVentas.toFixed(2)}</div>
+            </div>
+            <div style="background:#f8f9fa; padding:12px; border-radius:8px;">
+                <div style="font-size:12px; color:#555;">Efectivo / Tarjeta</div>
+                <div style="font-size:15px; font-weight:bold;">$${totEf.toFixed(2)} / $${totTar.toFixed(2)}</div>
+            </div>
+            <div style="background:#f8f9fa; padding:12px; border-radius:8px;">
+                <div style="font-size:12px; color:#555;">Transf. / Crédito</div>
+                <div style="font-size:15px; font-weight:bold;">$${totTra.toFixed(2)} / $${totCre.toFixed(2)}</div>
+            </div>
+            <div style="background:${totDiff < -0.01 ? '#f8d7da' : '#d1e7dd'}; padding:12px; border-radius:8px;">
+                <div style="font-size:12px; color:#333;">Diferencia acumulada</div>
+                <div style="font-size:20px; font-weight:900; color:${totDiff < -0.01 ? '#842029' : '#0f5132'};">$${totDiff.toFixed(2)}</div>
+            </div>
+        `;
+
+        const filasCaj = Object.entries(porCajero).map(([nom, st]) =>
+            `<div style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #eee; font-size:13px;">
+                <span><b>${nom}</b> (${st.cortes} cortes, ${st.faltantes} con faltante)</span>
+                <b style="color:${st.diffAcum < -0.01 ? '#842029' : '#0f5132'};">$${st.diffAcum.toFixed(2)}</b>
+            </div>`
+        ).join('');
+        cajerosBox.innerHTML = `<h4 style="margin:0 0 8px;">Resumen por cajero</h4>${filasCaj || '<div style="color:#777; font-size:13px;">Sin datos en el periodo.</div>'}`;
+
+        alertasBox.innerHTML = `<h4 style="margin:0 0 8px; color:#842029;">⚠️ Alertas (diferencia ≥ $${umbral.toFixed(2)})</h4>` +
+            (alertas.length ? `<div style="font-size:13px; line-height:1.6;">${alertas.join('<br>')}</div>` : '<div style="color:#0f5132; font-size:13px;">✅ Sin diferencias grandes en este periodo.</div>');
+    } catch (e) {
+        console.error('❌ Error en análisis de cortes:', e);
+        kpis.innerHTML = '<div style="color:#b02a37;">⚠️ Error al generar análisis.</div>';
+    }
+};
+
+window.cerrarCajaRemotaAdmin = function(idx) {
+    const s = window._cacheAbiertasAdmin[idx];
+    if (!s) {
+        alert('⚠️ No se encontró la sesión seleccionada.');
+        return;
+    }
+    const modalAdm = document.getElementById('modalAdminCajas');
+    if (modalAdm) modalAdm.style.display = 'none';
+
+    if (typeof window.abrirModalCorteModos === 'function') {
+        window.abrirModalCorteModos(s);
+    } else {
+        alert('⚠️ Primero agrega el modal de corte (bloque 1).');
+    }
+};
+
+window.verDesgloseSesionCorte = async function() {
+    const s = window.sesionCorteEnCurso;
+    const box = document.getElementById('corte_desglose_detalle');
+    if (!s || !box) return;
+
+    box.innerHTML = '<div style="color:#666;">⏳ Cargando gastos, retiros e ingresos...</div>';
+
+    const coleccionesGastos = ['gastos', 'movimientos_caja', 'caja_movimientos', 'egresos', 'retiros'];
+    const coleccionesCompras = ['compras'];
+    const nid = (typeof window.obtenerNegocioIdAdmin === 'function') ? window.obtenerNegocioIdAdmin() : '';
+
+    let movimientos = [];
+
+    try {
+        if (typeof pb !== 'undefined' && navigator.onLine && s.id) {
+            // Buscar en colecciones de gastos / retiros / ingresos
+            for (const col of coleccionesGastos) {
+                try {
+                    const filtro = nid
+                        ? `negocio_id = "${nid}" && (id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`
+                        : `(id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`;
+                    const recs = await pb.collection(col).getFullList({ filter: filtro, sort: '-created', requestKey: null });
+                    recs.forEach(r => {
+                        const d = r.data || r;
+                        movimientos.push({
+                            tipo: d.tipo || col,
+                            concepto: d.concepto || d.motivo || d.descripcion || d.detalle || 'Sin concepto',
+                            hora: d.hora || (r.created ? new Date(r.created).toLocaleTimeString() : ''),
+                            monto: parseFloat(d.monto || d.total || 0),
+                            esIngreso: /ingreso|entrada|abono/i.test(String(d.tipo || ''))
+                        });
+                    });
+                } catch (_) { /* La colección no existe o tiene otro filtro */ }
+            }
+
+            // Buscar compras en efectivo de esta sesión
+            for (const col of coleccionesCompras) {
+                try {
+                    const filtro = nid
+                        ? `negocio_id = "${nid}" && (id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`
+                        : `(id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`;
+                    const recs = await pb.collection(col).getFullList({ filter: filtro, sort: '-created', requestKey: null });
+                    recs.forEach(r => {
+                        const d = r.data || r;
+                        movimientos.push({
+                            tipo: 'Compra',
+                            concepto: d.proveedor || d.concepto || d.nota || 'Compra en efectivo',
+                            hora: d.hora || (r.created ? new Date(r.created).toLocaleTimeString() : ''),
+                            monto: parseFloat(d.total || d.monto || 0),
+                            esIngreso: false
+                        });
+                    });
+                } catch (_) {}
+            }
+        } else if (window.dbLocal) {
+            // Respaldo local (offline)
+            for (const tbl of [...coleccionesGastos, ...coleccionesCompras]) {
+                if (dbLocal[tbl]?.toArray) {
+                    const rows = await dbLocal[tbl].toArray().catch(() => []);
+                    rows.filter(r => String(r.id_sesion_caja) === String(s.id)).forEach(d => {
+                        movimientos.push({
+                            tipo: d.tipo || tbl,
+                            concepto: d.concepto || d.motivo || d.descripcion || d.proveedor || 'Sin concepto',
+                            hora: d.hora || '',
+                            monto: parseFloat(d.monto || d.total || 0),
+                            esIngreso: /ingreso|entrada|abono/i.test(String(d.tipo || ''))
+                        });
+                    });
+                }
+            }
+        }
+
+        if (!movimientos.length) {
+            box.innerHTML = '<div style="color:#777; padding:6px;">No se encontraron gastos, retiros ni compras ligados a este <b>id_sesion_caja</b>.</div>';
+            return;
+        }
+
+        const filas = movimientos.map(m => {
+            const color = m.esIngreso ? '#0f5132' : '#842029';
+            const signo = m.esIngreso ? '+' : '-';
+            return `
+                <div style="display:flex; justify-content:space-between; align-items:center; padding:5px 0; border-bottom:1px dashed #ddd;">
+                    <div>
+                        <span style="font-weight:bold; color:${color};">[${m.tipo}]</span>
+                        <span>${m.concepto}</span>
+                        <div style="font-size:10px; color:#666;">${m.hora}</div>
+                    </div>
+                    <b style="color:${color}; white-space:nowrap;">${signo}$${Math.abs(m.monto).toFixed(2)}</b>
+                </div>
+            `;
+        }).join('');
+
+        box.innerHTML = `
+            <div style="background:#f1f3f5; padding:6px 8px; border-radius:6px; margin-bottom:6px;">
+                Movimientos encontrados: <b>${movimientos.length}</b>
+            </div>
+            ${filas}
+        `;
+    } catch (e) {
+        console.error('❌ Error cargando gastos/movimientos:', e);
+        box.innerHTML = '<div style="color:#b02a37;">⚠️ No se pudo cargar el desglose.</div>';
+    }
+};
+
+window.corregirFondoInicialCorte = async function() {
+    const s = window.sesionCorteEnCurso;
+    if (!s) return;
+
+    const original = (typeof window.fondoInicialOriginalCorte === 'number')
+        ? window.fondoInicialOriginalCorte
+        : (parseFloat(s.monto_inicial) || 0);
+    const actual = parseFloat(s.monto_inicial) || 0;
+
+    const entrada = prompt(
+        `Ingresa el Fondo Inicial correcto:\n(Original capturado por el cajero: $${original.toFixed(2)})`,
+        actual.toFixed(2)
+    );
+    if (entrada === null) return; // Canceló
+
+    const nuevoMonto = parseFloat(entrada);
+    if (isNaN(nuevoMonto) || nuevoMonto < 0) {
+        return alert('⚠️ Ingresa un monto numérico válido (0 o mayor).');
+    }
+
+    const nuevoMontoFijo = parseFloat(nuevoMonto.toFixed(2));
+    const cambioReal = Math.abs(nuevoMontoFijo - actual) > 0.001;
+    if (!cambioReal) return;
+
+    const quienCorrigio = (typeof usuarioActual !== 'undefined' && usuarioActual)
+        ? usuarioActual
+        : (s.cajero || 'Admin');
+    const fechaHoraTxt = new Date().toLocaleString();
+
+    // 1. Preparar nota de auditoría (sin borrar lo que ya estaba escrito)
+    const sello = `[Fondo inicial corregido por ${quienCorrigio} el ${fechaHoraTxt}: antes $${original.toFixed(2)} -> ahora $${nuevoMontoFijo.toFixed(2)}]`;
+    const txtNotas = document.getElementById('corte_notas');
+    const baseNotas = (txtNotas ? txtNotas.value : (s.notas || ''))
+        .replace(/\[Fondo inicial corregido.*?\]/g, '')
+        .trim();
+    const notasActualizadas = baseNotas ? `${baseNotas}\n${sello}` : sello;
+
+    // 2. Preparar historial dentro de arqueo_json
+    const arqActual = (s.arqueo_json && typeof s.arqueo_json === 'object') ? s.arqueo_json : {};
+    const historialCambios = Array.isArray(arqActual.correcciones_fondo) ? arqActual.correcciones_fondo : [];
+    historialCambios.push({
+        por: quienCorrigio,
+        fecha: new Date().toISOString(),
+        antes: actual,
+        despues: nuevoMontoFijo
+    });
+    const nuevoArqueoJson = {
+        ...arqActual,
+        fondo_inicial_original: arqActual.fondo_inicial_original ?? original,
+        fondo_inicial_corregido: nuevoMontoFijo,
+        fondo_corregido_por: quienCorrigio,
+        correcciones_fondo: historialCambios
+    };
+
+    if (Array.isArray(window._cacheAbiertasAdmin)) {
+    const i = window._cacheAbiertasAdmin.findIndex(x => x.id === s.id);
+    if (i >= 0) {
+        window._cacheAbiertasAdmin[i].monto_inicial = nuevoMontoFijo;
+        window._cacheAbiertasAdmin[i].notas = notasActualizadas;
+        window._cacheAbiertasAdmin[i].arqueo_json = nuevoArqueoJson;
+    }
+}
+
+    // 3. Guardar inmediatamente en PocketBase aunque la caja siga abierta
+    if (typeof pb !== 'undefined' && navigator.onLine && s.id) {
+        try {
+            await pb.collection('cajas_sesiones').update(s.id, {
+                monto_inicial: nuevoMontoFijo,
+                notas: notasActualizadas,
+                arqueo_json: nuevoArqueoJson
+            }, { requestKey: null });
+        } catch (e) {
+            console.error('❌ Error al guardar corrección de fondo inicial:', e);
+            return alert('⚠️ No se pudo guardar la corrección en el servidor. Revisa tu conexión.');
+        }
+    }
+
+    // 4. Actualizar estado en memoria y caché local
+    s.monto_inicial = nuevoMontoFijo;
+    s.notas = notasActualizadas;
+    s.arqueo_json = nuevoArqueoJson;
+    window.fondoInicialCorregido = (Math.abs(s.monto_inicial - original) > 0.001);
+
+    if (window.sesionCajaActual && window.sesionCajaActual.id === s.id) {
+        window.sesionCajaActual.monto_inicial = nuevoMontoFijo;
+        window.sesionCajaActual.notas = notasActualizadas;
+        window.sesionCajaActual.arqueo_json = nuevoArqueoJson;
+    }
+
+    // 5. Refrescar UI del modal
+    const elFondo = document.getElementById('corte_fondo');
+    if (elFondo) elFondo.innerText = nuevoMontoFijo.toFixed(2);
+
+    const elEsp = document.getElementById('rapido_esperado');
+    if (elEsp) elEsp.innerText = window.calcularEsperadoSesion(s).toFixed(2);
+
+    const aviso = document.getElementById('corte_fondo_anterior_aviso');
+    if (aviso) {
+        aviso.style.display = 'block';
+        aviso.innerText = `⚠️ Corregido por ${quienCorrigio}: antes $${original.toFixed(2)}`;
+    }
+
+    if (txtNotas) txtNotas.value = notasActualizadas;
+    if (typeof window.recalcularResultadoRapido === 'function') window.recalcularResultadoRapido();
+    if (window.modoCorteActual === 'guiado' && typeof window.irPasoGuiado === 'function') {
+        window.irPasoGuiado(3);
+    }
+
+    alert(`✅ Fondo inicial actualizado a $${nuevoMontoFijo.toFixed(2)} y guardado (por ${quienCorrigio}).`);
+};
+window.construirGridCalcRapido = function() {
+    const grid = document.getElementById('rapido_grid_denominaciones');
+    if (!grid) return;
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    grid.innerHTML = denoms.map((d, idx) => {
+        const id = `rdenom_${String(d).replace('.', '_')}`;
+        const label = d >= 20 ? `💵 $${d}` : `🪙 $${d}`;
+        return `
+            <div style="display:flex; align-items:center; justify-content:space-between; background:#fff; padding:5px 8px; border-radius:6px; border:1px solid #e5e5e5;">
+                <span style="font-weight:bold; font-size:12px;">${label}</span>
+                <input type="number" id="${id}" min="0" step="1" placeholder="0"
+                    oninput="recalcularCalcRapido()"
+                    onkeydown="saltarDenominacionRapido(event, ${idx})"
+                    style="width:58px; padding:4px; text-align:center; border:1px solid #ccc; border-radius:4px;">
+            </div>
+        `;
+    }).join('');
+};
+
+window.saltarDenominacionRapido = function(e, idx) {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    const siguiente = denoms[idx + 1];
+    if (siguiente !== undefined) {
+        const elSig = document.getElementById(`rdenom_${String(siguiente).replace('.', '_')}`);
+        if (elSig) { elSig.focus(); elSig.select(); }
+    } else {
+        window.aplicarCalcRapido();
+    }
+};
+
+window.toggleCalcRapido = function() {
+    const panel = document.getElementById('rapido_calc_panel');
+    const btn = document.getElementById('btn_toggle_calc_rapido');
+    if (!panel) return;
+    const abrir = panel.style.display === 'none';
+    if (abrir) {
+        if (!document.getElementById('rapido_grid_denominaciones')?.children.length) {
+            window.construirGridCalcRapido();
+        }
+        panel.style.display = 'block';
+        if (btn) btn.innerText = '✖ Ocultar calculadora';
+        const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+        const primero = document.getElementById(`rdenom_${String(denoms[0]).replace('.', '_')}`);
+        if (primero) setTimeout(() => primero.focus(), 50);
+    } else {
+        panel.style.display = 'none';
+        if (btn) btn.innerText = '🧮 Contar billetes';
+    }
+};
+
+window.recalcularCalcRapido = function() {
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    let total = 0;
+    denoms.forEach(d => {
+        const el = document.getElementById(`rdenom_${String(d).replace('.', '_')}`);
+        const cant = parseInt(el?.value, 10) || 0;
+        if (cant > 0) total += cant * d;
+    });
+    const elTotal = document.getElementById('rapido_calc_total');
+    if (elTotal) elTotal.innerText = total.toFixed(2);
+    return parseFloat(total.toFixed(2));
+};
+
+window.limpiarCalcRapido = function() {
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    denoms.forEach(d => {
+        const el = document.getElementById(`rdenom_${String(d).replace('.', '_')}`);
+        if (el) el.value = '';
+    });
+    window.recalcularCalcRapido();
+};
+
+window.aplicarCalcRapido = function() {
+    const total = window.recalcularCalcRapido();
+    const input = document.getElementById('rapido_contado');
+    if (input) input.value = total.toFixed(2);
+    if (typeof window.recalcularResultadoRapido === 'function') window.recalcularResultadoRapido();
+    const panel = document.getElementById('rapido_calc_panel');
+    const btn = document.getElementById('btn_toggle_calc_rapido');
+    if (panel) panel.style.display = 'none';
+    if (btn) btn.innerText = '🧮 Contar billetes';
+};
+window.construirGridDenominaciones = function() {
+    const grid = document.getElementById('grid_denominaciones') || document.getElementById('ciego_grid_denominaciones');
+    if (!grid) return;
+    const denoms = window.DENOMINACIONES_MXN || [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
+    grid.innerHTML = denoms.map(d => {
+        const id = `denom_${String(d).replace('.', '_')}`;
+        const label = d >= 20 ? `💵 $${d}` : `🪙 $${d}`;
+        return `
+            <div style="display:flex; align-items:center; justify-content:space-between; background:#fff; padding:5px 8px; border-radius:6px; border:1px solid #e5e5e5;">
+                <span style="font-weight:bold; font-size:12px;">${label}</span>
+                <input type="number" id="${id}" min="0" step="1" placeholder="0"
+                    oninput="if (typeof window.actualizarTotalCiego === 'function') window.actualizarTotalCiego();"
+                    style="width:58px; padding:4px; text-align:center; border:1px solid #ccc; border-radius:4px;">
+            </div>
+        `;
+    }).join('');
+};
+// Termina el bloque de cortes de caja
 
 window.auditarCapacidadSaaS = async function() {
     console.log("🔍 Iniciando escaneo de capacidad de VENTAS en la nube...");
