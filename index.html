@@ -208,6 +208,9 @@ body {
     <h2 style="margin-top:0; color:#343a40; border-bottom: 3px solid #dc3545; padding-bottom: 10px;">🕵️‍♂️ Panel de Auditoría: Inventarios Pendientes</h2>
     <!-- 🌟 CONTENEDOR DE BOTONES DE ACCIÓN 🌟 -->
     <div style="text-align: right; margin-top: 15px; margin-bottom: 20px;">
+        <button type="button" id="btn_admin_cajas" onclick="abrirModalAdminCajas()" style="background: #198754; color: white; font-size: 13px; padding: 8px 14px; font-weight: bold; border: none; border-radius: 6px; cursor: pointer; box-shadow: 0 2px 4px rgba(0,0,0,0.1); white-space: nowrap;">
+        🏦 Control de Cajas
+    </button>
         <button style="background-color: var(--info, #17a2b8); color: white; border: none; padding: 10px 15px; border-radius: 5px; cursor: pointer; font-weight: bold; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" onclick="mostrarEstadisticasAuditoria()">
             📊 VER PROGRESO DEL MES
         </button>
@@ -813,10 +816,11 @@ body {
         ✂️ Hacer Precorte
     </button>
 
-    
-    <button type="button" id="btn_admin_cajas" class="btn-final" onclick="abrirModalAdminCajas()">
+   
+<button type="button" id="btn_admin_cajas" class="btn-final" style="background: #198754; color: white; width: 100%; font-size: 14px; padding: 12px; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; box-shadow: 0 4px 6px rgba(0,0,0,0.1);" onclick="abrirModalAdminCajas()">
     🏦 Control de Cajas
 </button>
+    
 
 </div>
 
@@ -1639,7 +1643,7 @@ body {
 
         <!-- Info del turno -->
         <div id="corte_info_turno" style="background:#f8f9fa; padding:10px 12px; border-radius:8px; font-size:13px; margin-bottom:12px; line-height:1.6;">
-    Sucursal: <b id="corte_sucursal">-</b> | Cajero: <b id="corte_cajero">-</b><br>
+    Sucursal: <b id="modal_corte_sucursal">-</b> | Cajero: <b id="modal_corte_cajero">-</b><br>
     Fondo inicial: $<b id="corte_fondo">0.00</b>
     <button type="button" onclick="corregirFondoInicialCorte()" style="margin-left:6px; padding:2px 8px; font-size:11px; background:#fff3cd; color:#664d03; border:1px solid #ffecb5; border-radius:4px; cursor:pointer; font-weight:bold;">
         ✏️ Corregir
@@ -2985,6 +2989,6 @@ body {
 
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
-<script src="app.js?v=47"></script>
+<script src="app.js?v=51"></script>
 </body>
 </html>

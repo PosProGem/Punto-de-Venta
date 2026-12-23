@@ -19808,10 +19808,9 @@ window.abrirModalCorteModos = function(sesionExterna = null) {
     window.fondoInicialCorregido = false;
 
     const calcPanel = document.getElementById('rapido_calc_panel');
-if (calcPanel) calcPanel.style.display = 'none';
-const btnCalc = document.getElementById('btn_toggle_calc_rapido');
-if (btnCalc) btnCalc.innerText = '🧮 Contar billetes';
-window.construirGridCalcRapido();
+    if (calcPanel) calcPanel.style.display = 'none';
+    const btnCalc = document.getElementById('btn_toggle_calc_rapido');
+    if (btnCalc) btnCalc.innerText = '🧮 Contar billetes';
 
     const avisoFondo = document.getElementById('corte_fondo_anterior_aviso');
     if (avisoFondo) {
@@ -19819,8 +19818,10 @@ window.construirGridCalcRapido();
         avisoFondo.innerText = '';
     }
 
-    document.getElementById('corte_sucursal').innerText = s.sucursal || (typeof sucursalActual !== 'undefined' ? sucursalActual : '');
-    document.getElementById('corte_cajero').innerText = s.cajero || (typeof usuarioActual !== 'undefined' ? usuarioActual : '');
+    const elModalSuc = document.getElementById('modal_corte_sucursal');
+    const elModalCaj = document.getElementById('modal_corte_cajero');
+    if (elModalSuc) elModalSuc.innerText = s.sucursal || (typeof sucursalActual !== 'undefined' ? sucursalActual : '');
+    if (elModalCaj) elModalCaj.innerText = s.cajero || (typeof usuarioActual !== 'undefined' ? usuarioActual : '');
     document.getElementById('corte_fondo').innerText = (parseFloat(s.monto_inicial) || 0).toFixed(2);
 
     const esperado = window.calcularEsperadoSesion(s);
@@ -19864,15 +19865,13 @@ window.construirGridCalcRapido();
     if (txtNotas) txtNotas.value = s.notas || '';
 
     if (typeof window.construirGridDenominaciones === 'function') {
-    window.construirGridDenominaciones();
-}
-if (typeof window.construirGridCalcRapido === 'function') {
-    window.construirGridCalcRapido();
-}
+        window.construirGridDenominaciones();
+    }
+    if (typeof window.construirGridCalcRapido === 'function') {
+        window.construirGridCalcRapido();
+    }
 
-    window.construirGridDenominaciones();
     window.cambiarModoCorte(window.modoCorteActual || 'rapido');
-
     document.getElementById('modalCorteModos').style.display = 'block';
 };
 
