@@ -402,49 +402,70 @@ let temporizadorKardex = null;
 if (typeof pb !== 'undefined') {
     pb.collection('kardex').subscribe('*', function (e) {
         if (e.action === 'create' || e.action === 'update') {
-            // 1. Acumulamos el movimiento en una lista temporal ultraligera (cero gasto de CPU)
-            bufferKardex.push(e.record);
-            
-            // 2. Antirrebote: esperamos 600ms de calma para procesar todo el lote junto
+            const miNeg = window.obtenerNegocioIdActual();
+            if (miNeg && e.record?.negocio_id && String(e.record.negocio_id) !== String(miNeg)) {
+                return; // Ignorar eventos de otros negocios
+            }
+
+            const normalizado = window.normalizarRegistroKardex(e.record, true);
+            if (!normalizado) return;
+
+            bufferKardex.push(normalizado);
+
             clearTimeout(temporizadorKardex);
             temporizadorKardex = setTimeout(async () => {
-                let lote = bufferKardex.splice(0, bufferKardex.length);
-                if (lote.length === 0) return;
+                let loteRaw = bufferKardex.splice(0, bufferKardex.length);
+                if (loteRaw.length === 0) return;
 
-                // 3. Guardado en disco en UN SOLO BLOQUE (Dexie bulkPut es instantáneo)
+                // Deduplicar dentro del mismo lote por id canónico
+                const mapaLote = new Map();
+                loteRaw.forEach(item => mapaLote.set(String(item.id), item));
+                const lote = Array.from(mapaLote.values());
+
                 if (window.dbLocal && dbLocal.kardex) {
                     await dbLocal.kardex.bulkPut(lote).catch(() => {});
                 }
 
-                // 4. Integración ultra-eficiente en memoria RAM sin bucles pesados
-                if (!window.historialKardex) window.historialKardex = [];
-                let mapaIndices = new Map(window.historialKardex.map((item, idx) => [item.id, idx]));
+                if (!Array.isArray(window.historialKardex)) window.historialKardex = [];
+                let mapaIndices = new Map(window.historialKardex.map((item, idx) => [String(item.doc_id || item.id), idx]));
 
                 for (let i = 0; i < lote.length; i++) {
                     let mov = lote[i];
-                    if (mapaIndices.has(mov.id)) {
-                        window.historialKardex[mapaIndices.get(mov.id)] = mov;
+                    let clave = String(mov.id);
+                    if (mapaIndices.has(clave)) {
+                        window.historialKardex[mapaIndices.get(clave)] = mov;
                     } else {
-                        window.historialKardex.push(mov);
-                        mapaIndices.set(mov.id, window.historialKardex.length - 1);
+                        window.historialKardex.unshift(mov);
+                        // Reconstruir índices tras unshift o simplemente reordenar al final
+                        mapaIndices = new Map(window.historialKardex.map((item, idx) => [String(item.doc_id || item.id), idx]));
                     }
                 }
 
-                console.log(`⚡ Lote Kardex procesado: ${lote.length} movimiento(s) guardados en disco y RAM.`);
+                window.historialKardex.sort((a, b) => (b._ts || 0) - (a._ts || 0));
+                if (window.historialKardex.length > 1500) {
+                    window.historialKardex = window.historialKardex.slice(0, 1500);
+                }
 
-                // 5. Un solo cálculo para el Cerebro
+                // Invalidar caché indexada para que la pestaña Kardex vea lo nuevo sin mellizos
+                kardexIndexado = null;
+                window.kardexIndexado = null;
+
+                console.log(`⚡ Lote Kardex procesado: ${lote.length} movimiento(s) normalizados en disco y RAM.`);
+
                 if (typeof window.actualizarCacheVentas === 'function') {
                     window.actualizarCacheVentas();
                 }
 
-                // 6. Redibujamos solo si estás viendo la pestaña de inventario
-                if (typeof tabActual !== 'undefined' && tabActual === 'i-tab' && typeof filtrarInventario === 'function') {
-                    filtrarInventario(true);
+                if (typeof tabActual !== 'undefined') {
+                    if (tabActual === 'i-tab' && typeof filtrarInventario === 'function') {
+                        filtrarInventario(true);
+                    } else if ((tabActual === 'k-tab' || tabActual === 'kardex') && typeof window.filtrarKardex === 'function') {
+                        window.filtrarKardex();
+                    }
                 }
-
-            }, 600); // 600ms de calma tras el último movimiento recibido
+            }, 600);
         }
-    }).catch(err => console.warn("⚠️ No se pudo conectar el socket en tiempo real:", err));
+    }).catch(err => console.warn("⚠️ No se pudo conectar el socket en tiempo real de Kardex:", err));
 }
 
                             
@@ -1486,7 +1507,7 @@ if (window.radarKardexActivo) {
     window.radarKardexActivo = true; 
     window.historialKardex = [];
 
-    if (typeof db !== 'undefined') {
+    if (typeof db !== 'undefined' && typeof pb === 'undefined') {
         db.collection("kardex").onSnapshot(async (querySnapshot) => {
             let tempKardex = [];
             
@@ -1531,35 +1552,126 @@ let kardexIndexado = null;
 window.kardexLimiteActual = 100;
 let ultimosResultadosKardex = [];
 
-function preprocesarMovimientoKardex(k) {
-    if (!k || k._ts !== undefined) return k;
+window.obtenerNegocioIdActual = function() {
+    return (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id)
+        || localStorage.getItem('pos_negocio_id_saas')
+        || localStorage.getItem('pos_negocio_id')
+        || '';
+};
 
-    let ts = 0;
-    if (k.fecha) {
+window.llaveUnicaKardex = function(k) {
+    if (!k) return '';
+    const normStr = (t) => String(t || '').toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+    const d = (k.data && typeof k.data === 'object') ? k.data : k;
+
+    const docId = String(d.doc_id || k.doc_id || '').trim();
+    // Si tiene un doc_id con formato timestamp_random (ej. 1798465170693_92000), es único por movimiento
+    if (docId && docId.includes('_')) {
+        return `DOC|${docId}`;
+    }
+
+    const folio = String(d.id_venta || d.folio || d.ref || d.referencia || '').trim();
+    const cod = String(d.codigo || d.cod || '').trim();
+    const tipo = normStr(d.tipo || '');
+    const suc = normStr(d.sucursal || '');
+    const cant = Number(parseFloat(d.cantidad) || 0).toFixed(3);
+    const fecha = String(d.fecha || '').trim();
+    const hora = String(d.hora || '').trim();
+
+    if (folio && cod) {
+        return `F|${folio}|${cod}|${tipo}|${suc}|${cant}|${hora}`;
+    }
+    if (cod && fecha && hora) {
+        const sA = (d.stock_antes !== undefined && d.stock_antes !== null && d.stock_antes !== '')
+            ? Number(parseFloat(d.stock_antes)).toFixed(3) : '';
+        const sD = (d.stock_despues !== undefined && d.stock_despues !== null && d.stock_despues !== '')
+            ? Number(parseFloat(d.stock_despues)).toFixed(3) : '';
+        return `H|${cod}|${tipo}|${suc}|${fecha}|${hora}|${cant}|${sA}|${sD}`;
+    }
+    return `ID|${String(docId || d.id || k.id || '')}`;
+};
+
+window.normalizarRegistroKardex = function(raw, desdeNube = false) {
+    if (!raw) return null;
+
+    // 1. Desempacar si viene envuelto en { id, doc_id, data: {...} } desde PocketBase / Realtime
+    let base = (raw.data && typeof raw.data === 'object') ? { ...raw.data } : { ...raw };
+    if (typeof raw.data === 'string') {
+        try { base = { ...JSON.parse(raw.data) }; } catch (_) {}
+    }
+    delete base.data; // Evitar anidamientos residuales
+
+    // 2. Unificar SIEMPRE id = doc_id para que IndexedDB no cree mellizos con el pb_id de 15 letras
+    const pbId = (raw.collectionId || (desdeNube && String(raw.id || '').length === 15 && !String(raw.id).includes('_')))
+        ? String(raw.id)
+        : (base.pb_id || raw.pb_id || '');
+
+    const idCanonico = String(base.doc_id || raw.doc_id || base.id || raw.id || '').trim();
+    if (!idCanonico) return null;
+
+    base.id = idCanonico;
+    base.doc_id = idCanonico;
+    if (pbId) base.pb_id = pbId;
+    if (raw.created || base.created) base.created = raw.created || base.created;
+    if (raw.updated || base.updated) base.updated = raw.updated || base.updated;
+
+    if (desdeNube) {
+        base.sync_pendiente = false;
+    } else if (base.sync_pendiente === undefined) {
+        base.sync_pendiente = false;
+    }
+
+    return preprocesarMovimientoKardex(base, true);
+};
+
+function preprocesarMovimientoKardex(k, forzarRecalculo = false) {
+    if (!k) return k;
+    if (k.data && typeof k.data === 'object') {
+        return window.normalizarRegistroKardex(k, true);
+    }
+    if (!forzarRecalculo && k._ts && k._ts > 0 && k._txt !== undefined) return k;
+
+    let ts = Number(k.timestamp_ms) || 0;
+
+    if (!ts && k.fecha) {
         let str = String(k.fecha).trim();
         let y, m, d;
         if (str.includes('-')) {
             let p = str.split('-');
-            y = parseInt(p[0]); m = parseInt(p[1]) - 1; d = parseInt(p[2]);
+            y = parseInt(p[0], 10); m = parseInt(p[1], 10) - 1; d = parseInt(p[2], 10);
         } else if (str.includes('/')) {
             let p = str.split('/');
-            d = parseInt(p[0]); m = parseInt(p[1]) - 1; y = parseInt(p[2]);
+            d = parseInt(p[0], 10); m = parseInt(p[1], 10) - 1; y = parseInt(p[2], 10);
         }
         if (y && !isNaN(d)) {
-            let dt = new Date(y, m, d, 0, 0, 0, 0);
-            ts = dt.getTime();
+            let hh = 0, mm = 0, ss = 0;
             if (k.hora) {
-                let hPartes = k.hora.split(':');
-                ts += ((parseInt(hPartes[0]) || 0) * 3600000) + ((parseInt(hPartes[1]) || 0) * 60000);
+                let hRaw = String(k.hora).toLowerCase().trim();
+                let esPM = hRaw.includes('p.m') || hRaw.includes('pm') || hRaw.includes('p. m');
+                let esAM = hRaw.includes('a.m') || hRaw.includes('am') || hRaw.includes('a. m');
+                let limpia = hRaw.replace(/[^\d:]/g, '');
+                let hPartes = limpia.split(':');
+                hh = parseInt(hPartes[0], 10) || 0;
+                mm = parseInt(hPartes[1], 10) || 0;
+                ss = parseInt(hPartes[2], 10) || 0;
+                if (esPM && hh < 12) hh += 12;
+                if (esAM && hh === 12) hh = 0;
             }
+            ts = new Date(y, m, d, hh, mm, ss, 0).getTime();
         }
     }
 
-    k._ts = ts;
-    k._txt = `${k.codigo || ''} ${k.nombre || ''} ${k.tipo || ''} ${k.cajero || ''} ${k.id_venta || ''}`.toLowerCase();
+    if (!ts && k.created) {
+        let parsed = Date.parse(String(k.created).replace(' ', 'T'));
+        if (!isNaN(parsed)) ts = parsed;
+    }
+
+    k._ts = ts || 0;
+    k._txt = `${k.codigo || ''} ${k.nombre || ''} ${k.tipo || ''} ${k.cajero || ''} ${k.id_venta || ''} ${k.folio || ''}`.toLowerCase();
     k._suc = String(k.sucursal || '').toLowerCase();
     return k;
 }
+window.preprocesarMovimientoKardex = preprocesarMovimientoKardex;
 
 window.filtrarKardex = function() {
     window.kardexLimiteActual = 1000; // Reinicia a 100 al escribir o cambiar fechas
@@ -1652,7 +1764,7 @@ async function ejecutarFiltradoKardex() {
     let filtroNorm = norm(tipoSeleccionado);
 
     // =========================================================================
-    // ⚡ RUTA RÁPIDA: MODO RESUMEN DIARIO (kardex_resumenes + hoy en vivo)
+    // ⚡ RUTA RÁPIDA: MODO RESUMEN DIARIO (kardex_resumenes + día completo en vivo)
     // =========================================================================
     const usarResumen = window.kardexModoResumen && !filtroNorm && typeof window.consultarKardexRapido === 'function';
 
@@ -1670,9 +1782,8 @@ async function ejecutarFiltradoKardex() {
             ? sucValorReal
             : (typeof sucursalActual !== 'undefined' ? sucursalActual : '');
 
-        let filasResumen = await window.consultarKardexRapido(rIni, rFin, sucConsulta, '');
+        let filasResumen = await window.consultarKardexRapido(rIni, rFin, sucConsulta, txt);
 
-        // Filtrar por texto de búsqueda (código o nombre)
         let terms = txt ? txt.split(/\s+/) : [];
         if (terms.length > 0) {
             filasResumen = filasResumen.filter(item => {
@@ -1681,7 +1792,6 @@ async function ejecutarFiltradoKardex() {
             });
         }
 
-        // Ordenar por fecha descendente y luego por mayor cantidad de movimientos
         filasResumen.sort((a, b) => {
             if (b.fecha !== a.fecha) return b.fecha.localeCompare(a.fecha);
             return (b.movs || 0) - (a.movs || 0);
@@ -1698,7 +1808,7 @@ async function ejecutarFiltradoKardex() {
     }
 
     // =========================================================================
-    // 📋 RUTA DETALLADA: MOVIMIENTO POR MOVIMIENTO (tu lógica original)
+    // 📋 RUTA DETALLADA: MOVIMIENTO POR MOVIMIENTO
     // =========================================================================
     const coincideTipo = (tipoItem, filtro) => {
         if (!filtro) return true;
@@ -1711,77 +1821,101 @@ async function ejecutarFiltradoKardex() {
         return itemNorm.includes(filtro);
     };
 
-    if (!kardexIndexado) {
+    const reconstruirIndiceLocal = async () => {
         let mapa = new Map();
         let enMemoria = window.historialKardex || window.kardex || [];
-        enMemoria.forEach(k => { if (k && k.id) mapa.set(String(k.id), preprocesarMovimientoKardex(k)); });
+        enMemoria.forEach(k => {
+            const proc = window.normalizarRegistroKardex(k, false);
+            if (!proc) return;
+            mapa.set(window.llaveUnicaKardex(proc), proc);
+        });
 
         if (window.dbLocal && dbLocal.kardex) {
             try {
                 let enDisco = await dbLocal.kardex.toArray();
                 enDisco.forEach(k => {
-                    if (k && k.id && !mapa.has(String(k.id))) {
-                        mapa.set(String(k.id), preprocesarMovimientoKardex(k));
-                    }
+                    const proc = window.normalizarRegistroKardex(k, false);
+                    if (!proc) return;
+                    const key = window.llaveUnicaKardex(proc);
+                    if (!mapa.has(key)) mapa.set(key, proc);
                 });
-            } catch (e) {}
+            } catch (_) {}
         }
-        kardexIndexado = Array.from(mapa.values());
+        return Array.from(mapa.values());
+    };
+
+    if (!kardexIndexado) {
+        kardexIndexado = await reconstruirIndiceLocal();
     }
 
-    if (txt && txt.length >= 3 && typeof pb !== 'undefined') {
-        let terminoClave = txt.match(/\d+/) ? txt.match(/\d+/)[0] : txt.split(/\s+/)[0];
-        let filtrosAProbar = [
-            `data.codigo ~ "${terminoClave}" || data.nombre ~ "${terminoClave}"`,
-            `data.codigo = "${terminoClave}"`,
-            `codigo ~ "${terminoClave}" || nombre ~ "${terminoClave}"`,
-            `codigo = "${terminoClave}"`
-        ];
+    // Consulta completa a PocketBase cuando hay búsqueda por texto/código o por rango de fechas
+    if ((txt.length >= 1 || fIniVal || fFinVal) && typeof pb !== 'undefined' && navigator.onLine) {
+        const miNegId = window.obtenerNegocioIdActual();
+        const prefijoNeg = miNegId ? `negocio_id = "${String(miNegId).replace(/"/g, '\\"')}" && ` : '';
 
-        let resNube = null;
+        let filtroFechaPB = '';
+        if (fIniVal) filtroFechaPB += ` && created >= "${fIniVal} 00:00:00"`;
+        if (fFinVal) {
+            let dFin = new Date(`${fFinVal}T00:00:00`);
+            dFin.setDate(dFin.getDate() + 2);
+            let fFinUTC = dFin.toISOString().split('T')[0];
+            filtroFechaPB += ` && created <= "${fFinUTC} 06:00:00"`;
+        }
+
+        let filtrosAProbar = [];
+        if (txt.length >= 1) {
+            let terminoClave = txt.match(/\d+/) ? txt.match(/\d+/)[0] : txt.split(/\s+/)[0];
+            let termEsc = String(terminoClave).replace(/"/g, '\\"');
+            filtrosAProbar = [
+                `${prefijoNeg}(data.codigo = "${termEsc}")${filtroFechaPB}`,
+                `${prefijoNeg}(data.codigo ~ "${termEsc}" || data.nombre ~ "${termEsc}")${filtroFechaPB}`,
+                `${prefijoNeg}(data ~ "${termEsc}")${filtroFechaPB}`
+            ];
+            if (!miNegId) filtrosAProbar.push(`data ~ "${termEsc}"`);
+        } else {
+            let soloFecha = filtroFechaPB.replace(/^ && /, '');
+            if (soloFecha) {
+                filtrosAProbar = [`${prefijoNeg}${soloFecha}`];
+            }
+        }
+
+        let itemsNube = [];
         for (let f of filtrosAProbar) {
             try {
-                resNube = await pb.collection('kardex').getList(1, 150, {
+                itemsNube = await pb.collection('kardex').getFullList({
                     filter: f,
                     sort: '-created',
                     requestKey: null
                 });
-                if (resNube && resNube.items) break;
-            } catch (errIntento) {}
+                if (itemsNube && itemsNube.length > 0) break;
+            } catch (_) {}
         }
 
-        if (resNube && resNube.items && resNube.items.length > 0) {
+        if (itemsNube && itemsNube.length > 0) {
             let nuevosAgregados = 0;
-            resNube.items.forEach(r => {
-                let d = r.data || r;
-                if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) {} }
-                let idReal = String(r.doc_id || d.id || r.id);
+            const llavesExistentes = new Set(kardexIndexado.map(x => window.llaveUnicaKardex(x)));
+            const loteGuardar = [];
 
-                if (!kardexIndexado.some(x => String(x.id) === idReal)) {
-                    let nuevoK = preprocesarMovimientoKardex({ ...d, id: idReal, doc_id: idReal, created: r.created });
+            itemsNube.forEach(r => {
+                let nuevoK = window.normalizarRegistroKardex(r, true);
+                if (!nuevoK) return;
+                let key = window.llaveUnicaKardex(nuevoK);
+
+                if (!llavesExistentes.has(key)) {
+                    llavesExistentes.add(key);
                     kardexIndexado.push(nuevoK);
+                    loteGuardar.push(nuevoK);
                     nuevosAgregados++;
-                    if (window.dbLocal && dbLocal.kardex) dbLocal.kardex.put(nuevoK).catch(() => {});
                 }
             });
 
+            if (loteGuardar.length > 0 && window.dbLocal && dbLocal.kardex) {
+                await dbLocal.kardex.bulkPut(loteGuardar).catch(() => {});
+            }
+
             if (nuevosAgregados > 0 && typeof window.recalcularKardexCalculadoLocal === 'function') {
                 await window.recalcularKardexCalculadoLocal();
-                let mapaRecalc = new Map();
-                (window.historialKardex || []).forEach(k => {
-                    if (k && k.id) mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
-                });
-                if (window.dbLocal && dbLocal.kardex) {
-                    try {
-                        let enDiscoRecalc = await dbLocal.kardex.toArray();
-                        enDiscoRecalc.forEach(k => {
-                            if (k && k.id && !mapaRecalc.has(String(k.id))) {
-                                mapaRecalc.set(String(k.id), preprocesarMovimientoKardex(k));
-                            }
-                        });
-                    } catch (e) {}
-                }
-                kardexIndexado = Array.from(mapaRecalc.values());
+                kardexIndexado = await reconstruirIndiceLocal();
             }
         }
     }
@@ -1792,10 +1926,10 @@ async function ejecutarFiltradoKardex() {
         let y, m, d;
         if (str.includes('-')) {
             let p = str.split('-');
-            y = parseInt(p[0]); m = parseInt(p[1]) - 1; d = parseInt(p[2]);
+            y = parseInt(p[0], 10); m = parseInt(p[1], 10) - 1; d = parseInt(p[2], 10);
         } else if (str.includes('/')) {
             let p = str.split('/');
-            d = parseInt(p[0]); m = parseInt(p[1]) - 1; y = parseInt(p[2]);
+            d = parseInt(p[0], 10); m = parseInt(p[1], 10) - 1; y = parseInt(p[2], 10);
         } else {
             return null;
         }
@@ -1806,16 +1940,27 @@ async function ejecutarFiltradoKardex() {
     let tsFin = parseFechaMs(fFinVal, true);
     let terms = txt ? txt.split(/\s+/) : [];
 
-    ultimosResultadosKardex = kardexIndexado.filter(k => {
+    let filtrados = kardexIndexado.filter(k => {
+        if (!k) return false;
         if (sucFiltro && !sucFiltro.includes("TODA") && norm(k.sucursal) !== sucFiltro) return false;
         if (!coincideTipo(k.tipo, filtroNorm)) return false;
         if (tsIni !== null && k._ts < tsIni) return false;
         if (tsFin !== null && k._ts > tsFin) return false;
-        if (terms.length > 0 && !terms.every(t => k._txt.includes(t))) return false;
+        if (terms.length > 0 && !terms.every(t => (k._txt || '').includes(t))) return false;
         return true;
     });
 
-    ultimosResultadosKardex.sort((a, b) => b._ts - a._ts);
+    filtrados.sort((a, b) => (b._ts || 0) - (a._ts || 0));
+
+    // Candado final de deduplicación antes de renderizar
+    const vistasUnicas = new Set();
+    ultimosResultadosKardex = filtrados.filter(k => {
+        const key = window.llaveUnicaKardex(k);
+        if (vistasUnicas.has(key)) return false;
+        vistasUnicas.add(key);
+        return true;
+    });
+
     renderizarFilasKardex(ultimosResultadosKardex);
 
     const filasRenderizadas = tablaCuerpo.querySelectorAll('tr[data-kardex-idx]');
@@ -5076,7 +5221,68 @@ function obtenerStockRealSucursal(prod, suc) {
     return 0;
 }
 
+window.guardarSesionCajaLocal = function(sesion) {
+    try {
+        if (!sesion || !sesion.id) return;
+        const payload = {
+            id: sesion.id,
+            doc_id: sesion.doc_id || sesion.id,
+            cajero: sesion.cajero || '',
+            sucursal: sesion.sucursal || '',
+            estado: sesion.estado || 'abierta',
+            fecha: sesion.fecha || sesion.fecha_apertura || '',
+            hora_apertura: sesion.hora_apertura || '',
+            monto_inicial: parseFloat(sesion.monto_inicial ?? sesion.fondo_inicial ?? 0) || 0,
+            updatedAt: Date.now()
+        };
+        localStorage.setItem('pos_sesion_caja_activa_v1', JSON.stringify(payload));
+        if (payload.cajero) {
+            const keyUsr = `pos_sesion_caja_${String(payload.cajero).trim().toLowerCase()}_${String(payload.sucursal || '').trim().toLowerCase()}`;
+            localStorage.setItem(keyUsr, JSON.stringify(payload));
+        }
+    } catch (_) {}
+};
 
+//Complemento Caja Abierta sin internet
+window.hidratarSesionCajaLocal = function(usr, suc) {
+    const cajeroObj = String(usr || '').trim().toLowerCase();
+    const sucObj = String(suc || '').trim().toLowerCase();
+    if (!cajeroObj) return null;
+
+    const candidatos = [];
+    const leerClave = (clave) => {
+        try {
+            const raw = localStorage.getItem(clave);
+            if (!raw) return;
+            const obj = JSON.parse(raw);
+            if (obj && typeof obj === 'object') candidatos.push(obj);
+        } catch (_) {}
+    };
+
+    leerClave(`pos_sesion_caja_${cajeroObj}_${sucObj}`);
+    leerClave('pos_sesion_caja_activa_v1');
+    if (window.sesionCorteEnCurso && typeof window.sesionCorteEnCurso === 'object') {
+        candidatos.push(window.sesionCorteEnCurso);
+    }
+
+    for (const s of candidatos) {
+        const cajeroS = String(s.cajero || '').trim().toLowerCase();
+        const sucS = String(s.sucursal || '').trim().toLowerCase();
+        const estadoS = String(s.estado || '').trim().toLowerCase();
+        const cerrada = Boolean(s.cerrada || s.fecha_cierre);
+
+        if (
+            s.id &&
+            !cerrada &&
+            estadoS === 'abierta' &&
+            cajeroS === cajeroObj &&
+            (!sucObj || !sucS || sucS === sucObj)
+        ) {
+            return s;
+        }
+    }
+    return null;
+};
 // ====================================================================
 // 🛒 CONFIRMAR VENTA (CON CANDADO ANTI-DUPLICADOS)
 // ====================================================================
@@ -5090,17 +5296,37 @@ window.confirmarVenta = async function(cambioFinal = 0) {
 
     // 🔒 CANDADO DE TURNO POR CAJERO: Nadie vende sin su propia caja abierta
     const usrValidar = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
-    const cajaValida = window.sesionCajaActual &&
-        window.sesionCajaActual.id &&
-        window.sesionCajaActual.estado === 'abierta' &&
-        window.sesionCajaActual.cajero === usrValidar;
+    const sucValidar = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
 
-    if (!cajaValida) {
+    let sesionValida = window.sesionCajaActual;
+    const esValida = (s) => Boolean(
+        s &&
+        s.id &&
+        s.estado === 'abierta' &&
+        !s.cerrada &&
+        !s.fecha_cierre &&
+        String(s.cajero || '').trim() === String(usrValidar || '').trim() &&
+        (!sucValidar || !s.sucursal || String(s.sucursal).trim() === String(sucValidar).trim())
+    );
+
+    if (!esValida(sesionValida) && typeof window.hidratarSesionCajaLocal === 'function') {
+        const recuperada = window.hidratarSesionCajaLocal(usrValidar, sucValidar);
+        if (esValida(recuperada)) {
+            window.sesionCajaActual = recuperada;
+            sesionValida = recuperada;
+        }
+    }
+
+    if (!esValida(sesionValida)) {
         alert(`⚠️ ${usrValidar || 'Cajero'}, no tienes una caja abierta a tu nombre.\n\nDebes iniciar tu turno antes de registrar ventas.`);
         const modalCobro = document.getElementById('modalCobro');
         if (modalCobro) modalCobro.style.display = 'none';
         if (typeof abrirMontoInicialCaja === 'function') abrirMontoInicialCaja();
         return;
+    }
+
+    if (typeof window.guardarSesionCajaLocal === 'function') {
+        window.guardarSesionCajaLocal(sesionValida);
     }
 
     const tiempoActual = Date.now();
@@ -5555,14 +5781,23 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
                         if (!pNube.data) pNube.data = {};
                         if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
 
-                        pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) - cantTotalDescontar).toFixed(3));
-                        pNube.data.updatedAt = Date.now();
+                        // 🔒 Candado idempotente: evita restar dos veces el mismo folio o si el Fantasma ya subió el stock descontado
+                        const ultimosFolios = Array.isArray(pNube.data._ult_ventas) ? pNube.data._ult_ventas : [];
+                        const yaDescontado = ultimosFolios.includes(String(idVentaNueva));
 
-                        let dataInvLimpia = typeof limpiarProductoParaNube === 'function'
-                            ? limpiarProductoParaNube(pNube.data)
-                            : pNube.data;
+                        if (!yaDescontado) {
+                            pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) - cantTotalDescontar).toFixed(3));
+                            pNube.data._ult_ventas = [String(idVentaNueva), ...ultimosFolios].slice(0, 15);
+                            pNube.data.updatedAt = Date.now();
 
-                        await pb.collection('inventario').update(pNube.id, { data: dataInvLimpia }, { requestKey: null });
+                            let dataInvLimpia = typeof limpiarProductoParaNube === 'function'
+                                ? limpiarProductoParaNube(pNube.data)
+                                : pNube.data;
+                            // Conservamos _ult_ventas aunque limpiarProductoParaNube filtre propiedades extra
+                            dataInvLimpia._ult_ventas = pNube.data._ult_ventas;
+
+                            await pb.collection('inventario').update(pNube.id, { data: dataInvLimpia }, { requestKey: null });
+                        }
 
                         if (pLoc) {
                             pLoc.stock[suc] = pNube.data.stock[suc];
@@ -5575,6 +5810,7 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
                         let dataCreacion = typeof limpiarProductoParaNube === 'function'
                             ? limpiarProductoParaNube(restoLoc)
                             : restoLoc;
+                        dataCreacion._ult_ventas = [String(idVentaNueva)];
                         let creado = await pb.collection('inventario').create({
                             doc_id: String(codItem),
                             data: dataCreacion,
@@ -11068,40 +11304,69 @@ window.cargarHistorialKardex = async function() {
     if (isCargandoKardex) return;
     isCargandoKardex = true;
 
-    console.log("☁️ Descargando historial de Kardex reciente (Modo Suave)...");
+    console.log("☁️ Descargando historial de Kardex reciente (Modo Unificado)...");
     try {
-        let listaSegura = [];
+        // 1. Purga automática en IndexedDB de registros mellizos (los que entraron con id = pb_id o envueltos en .data)
+        if (window.dbLocal && dbLocal.kardex) {
+            try {
+                const todosLocal = await dbLocal.kardex.toArray();
+                const idsABorrar = [];
+                const normalizadosParaGuardar = new Map();
+
+                for (const reg of todosLocal) {
+                    if (!reg) continue;
+                    const tieneEnvoltorioCrudo = reg.data && typeof reg.data === 'object';
+                    const norm = window.normalizarRegistroKardex(reg, !reg.sync_pendiente);
+                    if (!norm) continue;
+
+                    // Si el registro estaba guardado bajo un pb_id distinto de su doc_id canónico, borramos la llave vieja
+                    if (String(reg.id) !== String(norm.id) || tieneEnvoltorioCrudo) {
+                        idsABorrar.push(reg.id);
+                    }
+
+                    const existente = normalizadosParaGuardar.get(norm.id);
+                    if (!existente || existente.sync_pendiente !== true) {
+                        normalizadosParaGuardar.set(norm.id, norm);
+                    }
+                }
+
+                if (idsABorrar.length > 0) {
+                    await dbLocal.kardex.bulkDelete(idsABorrar);
+                    await dbLocal.kardex.bulkPut(Array.from(normalizadosParaGuardar.values()));
+                    console.log(`🧹 Limpieza Kardex IndexedDB: ${idsABorrar.length} registro(s) mellizos unificados.`);
+                }
+            } catch (eClean) {
+                console.warn("⚠️ Aviso limpiando caché local de Kardex:", eClean);
+            }
+        }
+
+        // 2. Descarga reciente desde PocketBase filtrada por negocio_id
+        const miNeg = window.obtenerNegocioIdActual();
+        const filtroNeg = miNeg ? `negocio_id = "${String(miNeg).replace(/"/g, '\\"')}"` : '';
+
+        let mapaDescarga = new Map();
         let pagina = 1;
         let totalPaginas = 1;
 
         while (pagina <= totalPaginas && pagina <= 2) {
-            let res = await pb.collection('kardex').getList(pagina, 500, {
-                sort: '-created',
-                requestKey: null
-            });
+            let opciones = { sort: '-created', requestKey: null };
+            if (filtroNeg) opciones.filter = filtroNeg;
+
+            let res = await pb.collection('kardex').getList(pagina, 500, opciones);
             totalPaginas = res.totalPages;
 
             res.items.forEach(r => {
-                let d = (r.data && typeof r.data === 'object') ? { ...r.data } : { ...r };
-                let idFinal = String(d.id || d.doc_id || r.doc_id || r.id || '').trim();
-                if (!idFinal) return; // Evita cualquier DataError en IndexedDB
-
-                d.id = idFinal;
-                d.doc_id = String(d.doc_id || r.doc_id || idFinal).trim();
-                d.pb_id = r.id;
-                d.created = r.created || d.created;
-                d.sync_pendiente = false;
-
-                if (typeof window.preprocesarMovimientoKardex === 'function') {
-                    d = window.preprocesarMovimientoKardex(d) || d;
+                const d = window.normalizarRegistroKardex(r, true);
+                if (d && !mapaDescarga.has(d.id)) {
+                    mapaDescarga.set(d.id, d);
                 }
-                listaSegura.push(d);
             });
             pagina++;
         }
 
+        let listaSegura = Array.from(mapaDescarga.values());
+
         if (window.dbLocal && dbLocal.kardex && listaSegura.length > 0) {
-            // Proteger movimientos locales que aún no suben o están marcados como calculados localmente
             const pendientesLocales = await dbLocal.kardex
                 .filter(k => k && (k.sync_pendiente === true || k.calculado_local === true))
                 .toArray()
@@ -11109,8 +11374,8 @@ window.cargarHistorialKardex = async function() {
 
             const mapaLocalProt = new Map();
             pendientesLocales.forEach(k => {
-                const key = String(k.doc_id || k.id || '').trim();
-                if (key) mapaLocalProt.set(key, k);
+                const norm = window.normalizarRegistroKardex(k, false);
+                if (norm) mapaLocalProt.set(norm.id, norm);
             });
 
             const loteParaDisco = listaSegura.filter(d => !mapaLocalProt.has(String(d.id)));
@@ -11118,28 +11383,28 @@ window.cargarHistorialKardex = async function() {
                 await dbLocal.kardex.bulkPut(loteParaDisco);
             }
 
-            // Combinar pendientes locales arriba + registros descargados
             const idsEnNube = new Set(listaSegura.map(d => String(d.id)));
-            const soloLocales = pendientesLocales.filter(k => !idsEnNube.has(String(k.doc_id || k.id)));
+            const soloLocales = Array.from(mapaLocalProt.values()).filter(k => !idsEnNube.has(String(k.id)));
             listaSegura = [
                 ...soloLocales,
                 ...listaSegura.map(d => mapaLocalProt.get(String(d.id)) || d)
             ];
         }
 
-        window.historialKardex = listaSegura.slice(0, 200);
+        listaSegura.sort((a, b) => (b._ts || 0) - (a._ts || 0));
+        window.historialKardex = listaSegura.slice(0, 1000);
+        kardexIndexado = null;
         window.kardexIndexado = null;
-        console.log(`📊 Historial de Kardex listo. Registros activos: ${window.historialKardex.length}`);
 
-        // Recalcular automáticamente si llegaron movimientos de otros dispositivos
+        console.log(`📊 Historial de Kardex listo. Registros activos en RAM: ${window.historialKardex.length}`);
+
         if (typeof window.recalcularKardexCalculadoLocal === 'function') {
             await window.recalcularKardexCalculadoLocal();
         }
 
-        if (typeof filtrarKardex === 'function' && typeof tabActual !== 'undefined' && tabActual === 'k-tab') {
+        if (typeof filtrarKardex === 'function' && typeof tabActual !== 'undefined' && (tabActual === 'k-tab' || tabActual === 'kardex')) {
             filtrarKardex();
         }
-
     } catch (error) {
         console.error("⚠️ Error descargando historial de Kardex:", error);
     } finally {
@@ -15510,44 +15775,85 @@ window.sincronizadorFantasma = async function() {
         // ==========================================
         // 👻 FASE 2: STOCK / INVENTARIO MODIFICADO OFFLINE
         // ==========================================
-        if (window.dbLocal.productos) {
-            let limiteInv = Date.now() - (24 * 60 * 60 * 1000);
+        if (window.dbLocal.productos && !window.ventaEnProceso) {
+            const ahoraSync = Date.now();
+            const limiteInv = ahoraSync - (24 * 60 * 60 * 1000);
+            // Esperamos al menos 25s desde updatedAt para NO chocar con confirmarVenta en segundo plano
+            const margenSeguridadMs = 25000;
+            const sucLocal = (typeof sucursalActual !== 'undefined' && sucursalActual)
+                ? sucursalActual
+                : (localStorage.getItem('pos_sucursal_v1') || localStorage.getItem('pos_sucursal_actual') || '');
+
             let prodsPendientes = await dbLocal.productos
-                .filter(p => p.sync_pendiente === true && (Number(p.updatedAt) || 0) > limiteInv)
+                .filter(p => {
+                    if (p.sync_pendiente !== true) return false;
+                    const ts = Number(p.updatedAt) || 0;
+                    return ts > limiteInv && (ahoraSync - ts) > margenSeguridadMs;
+                })
                 .toArray();
 
             for (let prod of prodsPendientes.slice(0, 15)) {
                 try {
                     let codStr = String(prod.cod || prod.id).trim();
-                    let { pb_id, sync_pendiente, ...resto } = prod;
-                    let dataLimpia = typeof limpiarProductoParaNube === 'function'
-                        ? limpiarProductoParaNube(resto)
-                        : resto;
-                    let payload = { negocio_id: negocioId, doc_id: codStr, data: dataLimpia };
+                    let codEsc = codStr.replace(/"/g, '\\"');
 
-                    if (pb_id && pb_id.length === 15) {
-                        await pb.collection('inventario').update(pb_id, payload, { requestKey: null });
-                    } else {
-                        let codEsc = codStr.replace(/"/g, '\\"');
+                    // Re-verificamos en disco por si confirmarVenta ya lo marcó en false mientras iterábamos
+                    let prodFresco = await dbLocal.productos.get(prod.cod || prod.id).catch(() => prod);
+                    if (!prodFresco || prodFresco.sync_pendiente !== true) continue;
+
+                    // Buscamos primero la versión actual de la nube para NO pisar el stock de otras sucursales
+                    let pNube = null;
+                    if (prodFresco.pb_id && prodFresco.pb_id.length === 15) {
+                        pNube = await pb.collection('inventario').getOne(prodFresco.pb_id, { requestKey: null }).catch(() => null);
+                    }
+                    if (!pNube) {
                         let ex = await pb.collection('inventario').getList(1, 1, {
                             filter: `negocio_id = "${negocioId}" && doc_id = "${codEsc}"`,
                             requestKey: null
                         });
-                        if (ex.items?.length > 0) {
-                            await pb.collection('inventario').update(ex.items[0].id, payload, { requestKey: null });
-                            prod.pb_id = ex.items[0].id;
-                        } else {
-                            let creado = await pb.collection('inventario').create(payload, { requestKey: null });
-                            prod.pb_id = creado.id;
-                        }
+                        if (ex.items?.length > 0) pNube = ex.items[0];
                     }
 
-                    prod.sync_pendiente = false;
+                    let { pb_id, sync_pendiente, ...restoLocal } = prodFresco;
+                    let dataParaSubir;
+
+                    if (pNube && pNube.data) {
+                        // Conservamos los stocks de las demás sucursales que están en la nube
+                        let stockFusionado = { ...(pNube.data.stock || {}) };
+                        if (sucLocal && restoLocal.stock && restoLocal.stock[sucLocal] !== undefined) {
+                            stockFusionado[sucLocal] = restoLocal.stock[sucLocal];
+                        } else if (!sucLocal && restoLocal.stock) {
+                            stockFusionado = { ...stockFusionado, ...restoLocal.stock };
+                        }
+                        dataParaSubir = {
+                            ...pNube.data,
+                            ...restoLocal,
+                            stock: stockFusionado
+                        };
+                    } else {
+                        dataParaSubir = restoLocal;
+                    }
+
+                    let dataLimpia = typeof limpiarProductoParaNube === 'function'
+                        ? limpiarProductoParaNube(dataParaSubir)
+                        : dataParaSubir;
+                    let payload = { negocio_id: negocioId, doc_id: codStr, data: dataLimpia };
+
+                    if (pNube) {
+                        await pb.collection('inventario').update(pNube.id, payload, { requestKey: null });
+                        prodFresco.pb_id = pNube.id;
+                    } else {
+                        let creado = await pb.collection('inventario').create(payload, { requestKey: null });
+                        prodFresco.pb_id = creado.id;
+                    }
+
+                    prodFresco.sync_pendiente = false;
                     if (window.inv && window.inv[codStr]) {
                         window.inv[codStr].sync_pendiente = false;
-                        window.inv[codStr].pb_id = prod.pb_id;
+                        window.inv[codStr].pb_id = prodFresco.pb_id;
+                        if (dataParaSubir.stock) window.inv[codStr].stock = dataParaSubir.stock;
                     }
-                    await dbLocal.productos.put(prod);
+                    await dbLocal.productos.put(prodFresco);
                     await esperar(120);
                 } catch (_) {
                     break;
@@ -18349,66 +18655,145 @@ window.ejecutarConsolidadorKardex = async function(diasAtras = 7) {
 };
 
 // Consulta ultrarrápida para tu pantalla de Kardex
-window.consultarKardexRapido = async function(fechaIni, fechaFin, sucursal, codigoFiltro = '') {
-    const miNegocioId = (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id)
-        ? pb.authStore.model.negocio_id
-        : localStorage.getItem('pos_negocio_id_saas');
+window.consultarKardexRapido = async function(fechaIni, fechaFin, sucursal, terminoBusqueda = '') {
+    const miNegocioId = window.obtenerNegocioIdActual();
     const hoy = (typeof getFechaLocal === 'function') ? getFechaLocal() : new Date().toISOString().split('T')[0];
+    const normSuc = (t) => String(t || '').toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+    const sucObjetivo = normSuc(sucursal);
 
     const filas = [];
+    const fechasCubiertasPorResumen = new Set();
 
-    // 1. Días pasados desde kardex_resumenes (1 sola petición ligera)
+    // 1. Días pasados consolidados en kardex_resumenes
     if (typeof pb !== 'undefined' && navigator.onLine && fechaIni < hoy) {
+        const filtrosRes = [];
+        if (miNegocioId) filtrosRes.push(`negocio_id = "${String(miNegocioId).replace(/"/g, '\\"')}"`);
+        if (sucursal) filtrosRes.push(`sucursal = "${String(sucursal).replace(/"/g, '\\"')}"`);
+        if (fechaIni) filtrosRes.push(`fecha >= "${fechaIni}"`);
+        if (fechaFin) filtrosRes.push(`fecha <= "${fechaFin < hoy ? fechaFin : hoy}"`);
+
         const res = await pb.collection('kardex_resumenes').getFullList({
-            filter: `negocio_id = "${miNegocioId}" && sucursal = "${sucursal}" && fecha >= "${fechaIni}" && fecha <= "${fechaFin}"`,
+            filter: filtrosRes.join(' && '),
             sort: '-fecha',
             requestKey: null
         }).catch(() => []);
 
         for (const dia of res) {
+            if (dia.fecha === hoy) continue; // Hoy siempre se calcula en vivo
             const mapa = dia.productos || {};
+            const llavesProd = Object.keys(mapa);
+            if (llavesProd.length > 0) fechasCubiertasPorResumen.add(dia.fecha);
+
             for (const [cod, info] of Object.entries(mapa)) {
-                if (codigoFiltro && cod !== String(codigoFiltro)) continue;
                 filas.push({ fecha: dia.fecha, codigo: cod, ...info, esResumen: true });
             }
         }
     }
 
-    // 2. Si el rango incluye HOY, agregamos lo de hoy desde memoria/local al vuelo
-    if (fechaFin >= hoy && Array.isArray(window.historialKardex)) {
-        const movsHoy = window.historialKardex
-            .filter(m => m.fecha === hoy && m.sucursal === sucursal && (!codigoFiltro || String(m.codigo) === String(codigoFiltro)))
-            .sort((a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0));
+    // 2. Determinar si necesitamos traer movimientos crudos (para HOY o para días pasados sin kardex_resumenes / búsqueda puntual)
+    const mapaCrudos = new Map();
+    const agregarMovCrudo = (raw, desdeNube = false) => {
+        const m = window.normalizarRegistroKardex(raw, desdeNube);
+        if (!m || !m.fecha) return;
+        if (fechaIni && m.fecha < fechaIni) return;
+        if (fechaFin && m.fecha > fechaFin) return;
+        if (fechasCubiertasPorResumen.has(m.fecha)) return; // Ya cubierto por resumen consolidado
+        if (sucObjetivo && !sucObjetivo.includes('TODA') && normSuc(m.sucursal) !== sucObjetivo) return;
 
-        const mapaHoy = {};
-        for (const m of movsHoy) {
-            const cod = String(m.codigo);
-            const cant = parseFloat(m.cantidad) || 0;
-            const tipo = String(m.tipo || '').toUpperCase();
-            if (!mapaHoy[cod]) {
-                mapaHoy[cod] = {
-                    fecha: hoy,
-                    codigo: cod,
-                    nom: m.nombre || 'Producto',
-                    inicial: parseFloat(m.stock_antes) || 0,
-                    entradas: 0,
-                    ventas: 0,
-                    otros: 0,
-                    final: parseFloat(m.stock_despues) || 0,
-                    movs: 0,
-                    esResumen: false
-                };
-            }
-            const p = mapaHoy[cod];
-            if (tipo === 'VENTA') p.ventas = parseFloat((p.ventas + Math.abs(cant)).toFixed(3));
-            else if (cant > 0) p.entradas = parseFloat((p.entradas + cant).toFixed(3));
-            else p.otros = parseFloat((p.otros + cant).toFixed(3));
-            p.final = parseFloat(m.stock_despues) || p.final;
-            p.movs += 1;
-        }
-        filas.unshift(...Object.values(mapaHoy));
+        const key = window.llaveUnicaKardex(m);
+        if (!mapaCrudos.has(key)) mapaCrudos.set(key, m);
+    };
+
+    // Cargar lo que tenemos en RAM e IndexedDB
+    (window.historialKardex || []).forEach(m => agregarMovCrudo(m, false));
+    if (window.dbLocal && dbLocal.kardex) {
+        const enDisco = await dbLocal.kardex.toArray().catch(() => []);
+        enDisco.forEach(m => agregarMovCrudo(m, false));
     }
 
+    // Descargar de PocketBase los movimientos completos de HOY (o del rango/término buscado si faltan resúmenes)
+    if (typeof pb !== 'undefined' && navigator.onLine) {
+        const fDesde = (fechaIni && fechaIni < hoy && fechasCubiertasPorResumen.size === 0) ? fechaIni : hoy;
+        if (!fechaFin || fechaFin >= fDesde) {
+            let dFin = new Date(`${(fechaFin || hoy)}T00:00:00`);
+            dFin.setDate(dFin.getDate() + 2);
+            const fHastaUTC = dFin.toISOString().split('T')[0];
+
+            const partesFiltro = [];
+            if (miNegocioId) partesFiltro.push(`negocio_id = "${String(miNegocioId).replace(/"/g, '\\"')}"`);
+            partesFiltro.push(`created >= "${fDesde} 00:00:00"`);
+            partesFiltro.push(`created <= "${fHastaUTC} 06:00:00"`);
+
+            if (terminoBusqueda) {
+                const termClave = terminoBusqueda.match(/\d+/) ? terminoBusqueda.match(/\d+/)[0] : terminoBusqueda.split(/\s+/)[0];
+                if (termClave) {
+                    const tEsc = String(termClave).replace(/"/g, '\\"');
+                    partesFiltro.push(`data ~ "${tEsc}"`);
+                }
+            }
+
+            const enNubeHoy = await pb.collection('kardex').getFullList({
+                filter: partesFiltro.join(' && '),
+                sort: 'created',
+                requestKey: null
+            }).catch(() => []);
+
+            if (enNubeHoy.length > 0) {
+                const paraGuardar = [];
+                enNubeHoy.forEach(r => {
+                    const norm = window.normalizarRegistroKardex(r, true);
+                    if (norm) {
+                        paraGuardar.push(norm);
+                        agregarMovCrudo(norm, true);
+                    }
+                });
+                if (paraGuardar.length > 0 && window.dbLocal && dbLocal.kardex) {
+                    dbLocal.kardex.bulkPut(paraGuardar).catch(() => {});
+                }
+            }
+        }
+    }
+
+    // 3. Agrupar movimientos crudos por (fecha + código) en orden cronológico ascendente
+    const movsOrdenados = Array.from(mapaCrudos.values()).sort((a, b) => (a._ts || 0) - (b._ts || 0));
+    const mapaPorDiaProd = new Map();
+
+    for (const m of movsOrdenados) {
+        const cod = String(m.codigo || m.cod || '').trim();
+        if (!cod) continue;
+        const claveGrupo = `${m.fecha}||${cod}`;
+        const cant = parseFloat(m.cantidad) || 0;
+        const tipo = String(m.tipo || '').toUpperCase();
+        const sAntesNum = parseFloat(m.stock_antes);
+        const sDespNum = parseFloat(m.stock_despues);
+
+        if (!mapaPorDiaProd.has(claveGrupo)) {
+            mapaPorDiaProd.set(claveGrupo, {
+                fecha: m.fecha,
+                codigo: cod,
+                nom: m.nombre || (typeof inv !== 'undefined' && inv[cod]?.nom) || 'Producto',
+                inicial: !isNaN(sAntesNum) ? sAntesNum : 0,
+                entradas: 0,
+                ventas: 0,
+                otros: 0,
+                final: !isNaN(sDespNum) ? sDespNum : 0,
+                movs: 0,
+                esResumen: m.fecha !== hoy
+            });
+        }
+
+        const p = mapaPorDiaProd.get(claveGrupo);
+        if (tipo === 'VENTA') p.ventas = parseFloat((p.ventas + Math.abs(cant)).toFixed(3));
+        else if (cant > 0) p.entradas = parseFloat((p.entradas + cant).toFixed(3));
+        else p.otros = parseFloat((p.otros + cant).toFixed(3));
+
+        if (!isNaN(sDespNum)) {
+            p.final = sDespNum; // Respeta correctamente cuando stock_despues es 0
+        }
+        p.movs += 1;
+    }
+
+    filas.unshift(...Array.from(mapaPorDiaProd.values()));
     return filas;
 };
 
@@ -20472,95 +20857,159 @@ window.verDesgloseSesionCorte = async function() {
 
     const coleccionesGastos = ['gastos', 'movimientos_caja', 'caja_movimientos', 'egresos', 'retiros'];
     const coleccionesCompras = ['compras'];
-    const nid = (typeof window.obtenerNegocioIdAdmin === 'function') ? window.obtenerNegocioIdAdmin() : '';
+    const nid = (typeof window.obtenerNegocioIdAdmin === 'function')
+        ? window.obtenerNegocioIdAdmin()
+        : (localStorage.getItem('pos_negocio_id_saas') || localStorage.getItem('pos_negocio_id') || '');
 
-    let movimientos = [];
+    const idsSesion = new Set(
+        [s.id, s.id_sesion_caja, s.doc_id]
+            .map(v => String(v || '').trim())
+            .filter(Boolean)
+    );
+    const fechaCorte = String(s.fecha || s.fecha_apertura || '').slice(0, 10);
+    const sucCorte = String(s.sucursal || '').trim().toLowerCase();
+
+    const extraerIdSesion = (r, d) => String(
+        d.id_sesion_caja || r.id_sesion_caja ||
+        d.sesion_id || d.id_turno || d.turno_id || d.caja_sesion_id || ''
+    ).trim();
+
+    const mapaMovs = new Map();
+    const agregarMov = (col, r, esCompra = false, esRespaldoFecha = false) => {
+        const d = (r && r.data && typeof r.data === 'object') ? r.data : (r || {});
+        const idSes = extraerIdSesion(r, d);
+        const docKey = String(d.doc_id || r.doc_id || d.id || r.id || '').trim();
+        const montoRaw = esCompra ? (d.total ?? d.monto ?? 0) : (d.monto ?? d.total ?? 0);
+        const monto = parseFloat(montoRaw) || 0;
+        if (monto === 0 && !d.concepto && !d.motivo && !d.proveedor) return;
+
+        const fechaMov = String(d.fecha || r.created || '').slice(0, 10);
+        const sucMov = String(d.sucursal || '').trim().toLowerCase();
+        const tipo = esCompra ? 'Compra' : (d.tipo || col);
+        const concepto = esCompra
+            ? (d.proveedor || d.concepto || d.nota || 'Compra en efectivo')
+            : (d.concepto || d.motivo || d.descripcion || d.detalle || 'Sin concepto');
+        const hora = d.hora || (r.created ? new Date(r.created).toLocaleTimeString() : '');
+        const esIngreso = !esCompra && /ingreso|entrada|abono/i.test(String(tipo));
+
+        const key = docKey || `${col}|${fechaMov}|${hora}|${concepto}|${monto}`;
+        const previo = mapaMovs.get(key);
+        if (previo && !previo.esRespaldoFecha) return;
+
+        mapaMovs.set(key, {
+            tipo,
+            concepto,
+            hora,
+            monto,
+            esIngreso,
+            fechaMov,
+            sucMov,
+            idSes,
+            esRespaldoFecha
+        });
+    };
 
     try {
-        if (typeof pb !== 'undefined' && navigator.onLine && s.id) {
-            // Buscar en colecciones de gastos / retiros / ingresos
-            for (const col of coleccionesGastos) {
-                try {
-                    const filtro = nid
-                        ? `negocio_id = "${nid}" && (id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`
-                        : `(id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`;
-                    const recs = await pb.collection(col).getFullList({ filter: filtro, sort: '-created', requestKey: null });
-                    recs.forEach(r => {
-                        const d = r.data || r;
-                        movimientos.push({
-                            tipo: d.tipo || col,
-                            concepto: d.concepto || d.motivo || d.descripcion || d.detalle || 'Sin concepto',
-                            hora: d.hora || (r.created ? new Date(r.created).toLocaleTimeString() : ''),
-                            monto: parseFloat(d.monto || d.total || 0),
-                            esIngreso: /ingreso|entrada|abono/i.test(String(d.tipo || ''))
-                        });
-                    });
-                } catch (_) { /* La colección no existe o tiene otro filtro */ }
-            }
+        // 1. Nube (PocketBase): traer por negocio/fecha si es posible y filtrar en cliente para evitar fallos de schema
+        if (typeof pb !== 'undefined' && navigator.onLine && idsSesion.size > 0) {
+            const cols = [
+                ...coleccionesGastos.map(c => ({ col: c, esCompra: false })),
+                ...coleccionesCompras.map(c => ({ col: c, esCompra: true }))
+            ];
 
-            // Buscar compras en efectivo de esta sesión
-            for (const col of coleccionesCompras) {
+            for (const { col, esCompra } of cols) {
                 try {
-                    const filtro = nid
-                        ? `negocio_id = "${nid}" && (id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`
-                        : `(id_sesion_caja = "${s.id}" || data.id_sesion_caja = "${s.id}")`;
-                    const recs = await pb.collection(col).getFullList({ filter: filtro, sort: '-created', requestKey: null });
-                    recs.forEach(r => {
-                        const d = r.data || r;
-                        movimientos.push({
-                            tipo: 'Compra',
-                            concepto: d.proveedor || d.concepto || d.nota || 'Compra en efectivo',
-                            hora: d.hora || (r.created ? new Date(r.created).toLocaleTimeString() : ''),
-                            monto: parseFloat(d.total || d.monto || 0),
-                            esIngreso: false
-                        });
+                    const filtros = [];
+                    if (nid) filtros.push(`negocio_id = "${String(nid).replace(/"/g, '\\"')}"`);
+                    if (fechaCorte) filtros.push(`created >= "${fechaCorte} 00:00:00"`);
+
+                    const recs = await pb.collection(col).getFullList({
+                        ...(filtros.length ? { filter: filtros.join(' && ') } : {}),
+                        sort: '-created',
+                        requestKey: null
                     });
+
+                    for (const r of recs) {
+                        const d = (r.data && typeof r.data === 'object') ? r.data : r;
+                        const idSes = extraerIdSesion(r, d);
+                        if (idsSesion.has(idSes)) {
+                            agregarMov(col, r, esCompra, false);
+                        }
+                    }
                 } catch (_) {}
             }
-        } else if (window.dbLocal) {
-            // Respaldo local (offline)
-            for (const tbl of [...coleccionesGastos, ...coleccionesCompras]) {
-                if (dbLocal[tbl]?.toArray) {
-                    const rows = await dbLocal[tbl].toArray().catch(() => []);
-                    rows.filter(r => String(r.id_sesion_caja) === String(s.id)).forEach(d => {
-                        movimientos.push({
-                            tipo: d.tipo || tbl,
-                            concepto: d.concepto || d.motivo || d.descripcion || d.proveedor || 'Sin concepto',
-                            hora: d.hora || '',
-                            monto: parseFloat(d.monto || d.total || 0),
-                            esIngreso: /ingreso|entrada|abono/i.test(String(d.tipo || ''))
-                        });
-                    });
+        }
+
+        // 2. Respaldo local (IndexedDB): siempre revisar por si hay offline o aún no subió
+        if (window.dbLocal) {
+            const cols = [
+                ...coleccionesGastos.map(c => ({ col: c, esCompra: false })),
+                ...coleccionesCompras.map(c => ({ col: c, esCompra: true }))
+            ];
+            for (const { col, esCompra } of cols) {
+                const tbl = dbLocal[col];
+                if (!tbl || typeof tbl.toArray !== 'function') continue;
+                const rows = await tbl.toArray().catch(() => []);
+                for (const r of rows) {
+                    const d = (r && r.data && typeof r.data === 'object') ? r.data : r;
+                    const idSes = extraerIdSesion(r, d);
+                    if (idsSesion.has(idSes)) {
+                        agregarMov(col, r, esCompra, false);
+                    }
                 }
             }
         }
 
+        let movimientos = Array.from(mapaMovs.values());
+        let modoRespaldo = false;
+
+        // 3. Si no hay ligados por id_sesion_caja, buscar por fecha + sucursal (sin mezclar con otros turnos si se puede)
+        if (!movimientos.length && fechaCorte && window.dbLocal) {
+            for (const col of coleccionesGastos) {
+                const tbl = dbLocal[col];
+                if (!tbl || typeof tbl.toArray !== 'function') continue;
+                const rows = await tbl.toArray().catch(() => []);
+                for (const r of rows) {
+                    const d = (r && r.data && typeof r.data === 'object') ? r.data : r;
+                    const fMov = String(d.fecha || r.created || '').slice(0, 10);
+                    const sMov = String(d.sucursal || '').trim().toLowerCase();
+                    if (fMov === fechaCorte && (!sucCorte || !sMov || sMov === sucCorte)) {
+                        agregarMov(col, r, false, true);
+                    }
+                }
+            }
+            movimientos = Array.from(mapaMovs.values());
+            modoRespaldo = movimientos.length > 0;
+        }
+
         if (!movimientos.length) {
-            box.innerHTML = '<div style="color:#777; padding:6px;">No se encontraron gastos, retiros ni compras ligados a este <b>id_sesion_caja</b>.</div>';
+            box.innerHTML = `<div style="color:#777; padding:6px;">No se encontraron gastos, retiros ni compras ligados a este <b>id_sesion_caja</b> (${Array.from(idsSesion).join(', ') || 'sin ID'}).</div>`;
             return;
         }
 
         const filas = movimientos.map(m => {
             const color = m.esIngreso ? '#0f5132' : '#842029';
             const signo = m.esIngreso ? '+' : '-';
+            const tagSinLiga = m.esRespaldoFecha
+                ? ' <span style="font-size:10px; color:#856404; background:#fff3cd; padding:1px 5px; border-radius:4px;">sin id_sesion_caja</span>'
+                : '';
             return `
                 <div style="display:flex; justify-content:space-between; align-items:center; padding:5px 0; border-bottom:1px dashed #ddd;">
                     <div>
                         <span style="font-weight:bold; color:${color};">[${m.tipo}]</span>
-                        <span>${m.concepto}</span>
-                        <div style="font-size:10px; color:#666;">${m.hora}</div>
+                        <span>${m.concepto}</span>${tagSinLiga}
+                        <div style="font-size:10px; color:#666;">${m.fechaMov || ''} ${m.hora}</div>
                     </div>
                     <b style="color:${color}; white-space:nowrap;">${signo}$${Math.abs(m.monto).toFixed(2)}</b>
                 </div>
             `;
         }).join('');
 
-        box.innerHTML = `
-            <div style="background:#f1f3f5; padding:6px 8px; border-radius:6px; margin-bottom:6px;">
-                Movimientos encontrados: <b>${movimientos.length}</b>
-            </div>
-            ${filas}
-        `;
+        const aviso = modoRespaldo
+            ? '<div style="background:#fff3cd; color:#664d03; padding:6px 8px; border-radius:6px; margin-bottom:6px; font-size:12px;">Mostrando movimientos de la fecha/sucursal sin <b>id_sesion_caja</b> ligado.</div>'
+            : `<div style="background:#f1f3f5; padding:6px 8px; border-radius:6px; margin-bottom:6px;">Movimientos encontrados: <b>${movimientos.length}</b></div>`;
+
+        box.innerHTML = `${aviso}${filas}`;
     } catch (e) {
         console.error('❌ Error cargando gastos/movimientos:', e);
         box.innerHTML = '<div style="color:#b02a37;">⚠️ No se pudo cargar el desglose.</div>';
