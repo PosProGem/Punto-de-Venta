@@ -1562,7 +1562,7 @@ function preprocesarMovimientoKardex(k) {
 }
 
 window.filtrarKardex = function() {
-    window.kardexLimiteActual = 100; // Reinicia a 100 al escribir o cambiar fechas
+    window.kardexLimiteActual = 1000; // Reinicia a 100 al escribir o cambiar fechas
     clearTimeout(timerDebounceKardex);
     timerDebounceKardex = setTimeout(async () => {
         await ejecutarFiltradoKardex();
@@ -2592,6 +2592,10 @@ window.intentarLogin = async function() {
     let pinValido = datosCajero && datosCajero.pin === p;
 
     if (pinValido) { 
+        // 🔒 Limpieza inmediata de cualquier turno del usuario anterior en RAM
+        if (window.sesionCajaActual && window.sesionCajaActual.cajero !== u) {
+            window.sesionCajaActual = null;
+        }
         let tabMenu = document.querySelector('.tab');
         if (tabMenu) tabMenu.style.display = 'flex';
 
@@ -2645,32 +2649,25 @@ window.intentarLogin = async function() {
         if (typeof window.verificarSuscripcion === 'function') window.verificarSuscripcion();
 
         setTimeout(async () => {
-            try {
-                let baseUrl = (typeof pb !== 'undefined' && pb.baseUrl) ? pb.baseUrl : 'https://onyx-badger.pikapod.net';
-                let miNegocioId = (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id) ? pb.authStore.model.negocio_id : localStorage.getItem('pos_negocio_id_saas');
-                
-                let filtroSesion = `estado='abierta' && cajero='${u}'`;
-                if (miNegocioId) filtroSesion += ` && negocio_id='${miNegocioId}'`;
+            // Limpiamos primero para nunca heredar la caja del usuario anterior
+            window.sesionCajaActual = null;
 
-                let urlSesion = `${baseUrl}/api/collections/cajas_sesiones/records?filter=${encodeURIComponent(filtroSesion)}&sort=-created&limit=1&_t=${Date.now()}`;
-                let res = await fetch(urlSesion, { 
-                    headers: { 'Authorization': pb.authStore.token },
-                    cache: 'no-store' 
-                });
-                if (res.ok) {
-                    let data = await res.json();
-                    if (data.items && data.items.length > 0) {
-                        window.sesionCajaActual = data.items[0].data || data.items[0];
-                        try { localStorage.setItem("pos_sesion_caja", JSON.stringify(window.sesionCajaActual)); } catch(e){}
-                    }
-                }
-            } catch(e) { console.warn("Aviso caja sesión:", e); }
+            if (typeof window.cargarSesionCajaActiva === 'function') {
+                await window.cargarSesionCajaActiva();
+            }
 
-            if (typeof actualizarIndicadorTurnoUI === 'function') actualizarIndicadorTurnoUI();
+            const tieneCajaPropia = window.sesionCajaActual &&
+                window.sesionCajaActual.estado === 'abierta' &&
+                window.sesionCajaActual.cajero === u;
 
-            if (!window.sesionCajaActual || window.sesionCajaActual.estado !== 'abierta') {
+            if (!tieneCajaPropia) {
+                window.sesionCajaActual = null;
+                if (typeof actualizarIndicadorTurnoUI === 'function') actualizarIndicadorTurnoUI();
+
                 let deseaAbrir = confirm(`🏪 No tienes ningún turno abierto, ${u}.\n\n¿Deseas INICIAR TURNO e ingresar el Fondo Inicial ahora?`);
-                if (deseaAbrir && typeof abrirMontoInicialCaja === 'function') abrirMontoInicialCaja();
+                if (deseaAbrir && typeof abrirMontoInicialCaja === 'function') {
+                    abrirMontoInicialCaja();
+                }
             }
         }, 400);
 
@@ -2750,8 +2747,34 @@ window.filtrarUsuariosPorSucursal = function() {
 
     selectorUsuarios.innerHTML = htmlUsuarios;
 };
-function cerrarSesion() { usuarioActual = ""; document.getElementById('login-screen').style.display = 'flex'; document.getElementById('login_pin').focus(); }
+function cerrarSesion() {
+    usuarioActual = "";
+    window.usuarioActivoGlobal = "";
+    window.sesionCajaActual = null;
+    window.sesionCorteEnCurso = null;
+    try {
+        localStorage.removeItem("pos_sesion_activa");
+        localStorage.removeItem("pos_sesion_caja");
+    } catch (e) {}
 
+    if (typeof window.actualizarIndicadorTurnoUI === "function") {
+        window.actualizarIndicadorTurnoUI();
+    }
+
+    const modalCobro = document.getElementById('modalCobro');
+    if (modalCobro) modalCobro.style.display = 'none';
+
+    const screen = document.getElementById('login-screen');
+    if (screen) {
+        screen.classList.remove('oculto');
+        screen.style.display = 'flex';
+    }
+    const pin = document.getElementById('login_pin');
+    if (pin) {
+        pin.value = '';
+        pin.focus();
+    }
+}
 function renderUsuarios() {
     if (typeof usuariosData === 'undefined' || !usuariosData) return;
     
@@ -5065,6 +5088,21 @@ window.confirmarVenta = async function(cambioFinal = 0) {
         return;
     }
 
+    // 🔒 CANDADO DE TURNO POR CAJERO: Nadie vende sin su propia caja abierta
+    const usrValidar = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
+    const cajaValida = window.sesionCajaActual &&
+        window.sesionCajaActual.id &&
+        window.sesionCajaActual.estado === 'abierta' &&
+        window.sesionCajaActual.cajero === usrValidar;
+
+    if (!cajaValida) {
+        alert(`⚠️ ${usrValidar || 'Cajero'}, no tienes una caja abierta a tu nombre.\n\nDebes iniciar tu turno antes de registrar ventas.`);
+        const modalCobro = document.getElementById('modalCobro');
+        if (modalCobro) modalCobro.style.display = 'none';
+        if (typeof abrirMontoInicialCaja === 'function') abrirMontoInicialCaja();
+        return;
+    }
+
     const tiempoActual = Date.now();
     if (window.ventaEnProceso || (window.ultimoEnterVenta && (tiempoActual - window.ultimoEnterVenta) < 600)) {
         return;
@@ -5284,7 +5322,9 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                 itemsTicketHtml += `<tr><td></td><td style="text-align:right;font-size:11px;color:#333;">↳ Precio Manual:</td><td style="text-align:right;font-size:11px;color:#333;">-$${diferencia.toFixed(2)}</td></tr>`;
             }
 
-            let costoUnitario = parseFloat(pMaestro.cos || pOriginal.cos || pMaestro.pc || pOriginal.pc || 0);
+            let cosBase = parseFloat(pMaestro.cos || pOriginal.cos || pMaestro.pc || pOriginal.pc || 0);
+            let ivaPct = parseFloat(pMaestro.iva || pOriginal.iva || 0);
+            let costoUnitario = parseFloat((cosBase * (1 + ivaPct / 100)).toFixed(2));
             detallesParaGuardar.push({
                 cod: x.cod,
                 nom: x.nom || 'Producto',
@@ -6597,31 +6637,28 @@ function calcVentaDesdeGanancia() {
 }
 
 function calcGananciaDesdeVenta() {
-    let costoReal = parseFloat(document.getElementById('c_real').value) || 0; 
+    let costoReal = parseFloat(document.getElementById('c_real').value) || 0;
     let precioVenta = parseFloat(document.getElementById('c_pv').value) || 0;
-    
-    // 🌟 MAGIA MAESTRO-ESPEJO: Detectamos si este producto tiene un Jefe asignado
-    let inputGrupo = document.getElementById('c_grupo'); // Asumiendo que c_grupo es el ID de la casilla del Maestro
+
+    // MAGIA MAESTRO-ESPEJO: Detectamos si este producto tiene un Jefe asignado
+    let inputGrupo = document.getElementById('c_grupo');
     let codMaestro = inputGrupo ? inputGrupo.value.trim() : "";
-    
-    // Si tiene un Maestro y este existe en el inventario, tomamos el costo del Jefe
+
     if (codMaestro && typeof inv !== 'undefined' && inv[codMaestro]) {
         let pMaestro = inv[codMaestro];
-        
-        // Obtenemos el costo del Maestro (tomando en cuenta si tiene costo promedio o IVA)
-        let costoMaestro = parseFloat(pMaestro.cos_promedio !== undefined ? pMaestro.cos_promedio : (pMaestro.cos || 0));
+
+        // Usamos != null y > 0 para que un null o 0 no rompa el cálculo
+        let cosProm = parseFloat(pMaestro.cos_promedio);
+        let costoMaestro = (!isNaN(cosProm) && cosProm > 0) ? cosProm : (parseFloat(pMaestro.cos) || 0);
         let ivaMaestro = parseFloat(pMaestro.iva) || 0;
-        
-        // Sobreescribimos el costoReal con el del Jefe
+
         costoReal = costoMaestro * (1 + (ivaMaestro / 100));
-        
-        // Si el precio de venta está vacío, también usamos el del Jefe por defecto
+
         if (precioVenta === 0) {
             precioVenta = parseFloat(pMaestro.pv) || 0;
         }
     }
 
-    // Hacemos la matemática final solo si hay un costo válido
     if (costoReal > 0) {
         document.getElementById('c_gan').value = (((precioVenta / costoReal) - 1) * 100).toFixed(2);
     } else {
@@ -10909,6 +10946,83 @@ window.renderKardex = async function() {
         console.error("❌ Error en renderKardex:", error);
     }
 };
+
+window.kardexLimite = 200; // Arranca con los 200 que ya tienes en local
+
+// Botón "+ Cargar 50+"
+window.cargarMasKardex = async function() {
+    const btn = document.getElementById('btn_kardex_cargar_mas');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerText = '⏳ Cargando 50 más...';
+    }
+    try {
+        window.kardexLimite += 50;
+
+        // Consulta directamente a PocketBase con el nuevo límite
+        const res = await pb.collection('kardex').getList(1, window.kardexLimite, {
+            sort: '-created'
+        });
+
+        // Normalizamos los registros (porque los campos vienen dentro de i.data)
+        const registros = res.items.map(i => ({
+            ...(i.data || {}),
+            id: i.id,
+            doc_id: i.doc_id || i.id,
+            created: i.created,
+            updated: i.updated,
+            stock_antes: i.stock_antes ?? i.data?.stock_antes,
+            stock_despues: i.stock_despues ?? i.data?.stock_despues
+        }));
+
+        // Los guardamos en la lista en memoria y en dbLocal si existe
+        if (window.dbLocal && dbLocal.kardex) {
+            await dbLocal.kardex.bulkPut(registros);
+        }
+        window.historialKardex = registros;
+
+        if (typeof window.filtrarKardex === 'function') {
+            window.filtrarKardex();
+        }
+    } catch (error) {
+        console.error('❌ Error al cargar más Kardex:', error);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerText = '➕ Cargar 50+';
+        }
+    }
+};
+
+// Función para buscar un código o texto directamente en PocketBase (si no aparece en local)
+window.buscarKardexEnNube = async function(texto) {
+    const q = String(texto || '').trim();
+    if (!q || typeof pb === 'undefined') return;
+    try {
+        const res = await pb.collection('kardex').getList(1, 100, {
+            filter: `data ~ "${q.replace(/"/g, '\\"')}"`,
+            sort: '-created'
+        });
+        const encontrados = res.items.map(i => ({
+            ...(i.data || {}),
+            id: i.id,
+            doc_id: i.doc_id || i.id,
+            created: i.created,
+            updated: i.updated,
+            stock_antes: i.stock_antes ?? i.data?.stock_antes,
+            stock_despues: i.stock_despues ?? i.data?.stock_despues
+        }));
+
+        if (encontrados.length > 0 && window.dbLocal && dbLocal.kardex) {
+            await dbLocal.kardex.bulkPut(encontrados);
+        }
+        return encontrados;
+    } catch (e) {
+        console.error('❌ Error buscando en PocketBase:', e);
+        return [];
+    }
+};
+
 // =========================================================================
 // 🕒 MOTOR DE NORMALIZACIÓN Y PARSEO CRONOLÓGICO DE KARDEX
 // =========================================================================
@@ -14090,71 +14204,103 @@ window.cargarSesionCajaActiva = async function() {
     try {
         let usrReal = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
 
-        // Si no hay nadie logueado, no cargamos ninguna caja
         if (!usrReal) {
             window.sesionCajaActual = null;
             return;
         }
 
-        // 1. Descargamos TODAS las cajas de la base de datos (sin filtros complejos que puedan fallar)
-        let records = [];
+        const miNegocioId = (typeof pb !== 'undefined' && pb.authStore?.model?.negocio_id)
+            ? pb.authStore.model.negocio_id
+            : localStorage.getItem('pos_negocio_id_saas');
+
+        // 1. Consultamos directo en PocketBase los turnos abiertos de ESTE cajero
+        let misTurnosAbiertos = [];
         try {
-            records = await pb.collection('cajas_sesiones').getFullList({
+            const usrEsc = String(usrReal).replace(/"/g, '\\"');
+            let filtro = `estado = "abierta" && cajero = "${usrEsc}"`;
+            if (miNegocioId) {
+                filtro += ` && negocio_id = "${String(miNegocioId).replace(/"/g, '\\"')}"`;
+            }
+
+            misTurnosAbiertos = await pb.collection('cajas_sesiones').getFullList({
+                filter: filtro,
+                sort: '-updated,-created',
+                requestKey: null
+            });
+        } catch (errPb) {
+            console.warn("⚠️ Falló filtro directo en cajas_sesiones, intentando respaldo:", errPb);
+            // Respaldo por si los campos en algunas filas están dentro de JSON o sin índice
+            let records = await pb.collection('cajas_sesiones').getFullList({
                 sort: '-created',
                 requestKey: null
             });
-        } catch(errPb) {
-            console.error("Error consultando cajas en PocketBase:", errPb);
-            return;
+            misTurnosAbiertos = records.filter(r => {
+                const est = r.estado ?? r.data?.estado;
+                const caj = r.cajero ?? r.data?.cajero;
+                const neg = r.negocio_id ?? r.data?.negocio_id;
+                const coincideNeg = !miNegocioId || !neg || neg === miNegocioId;
+                return est === 'abierta' && caj === usrReal && coincideNeg;
+            });
         }
 
-        // 🌟 2. FILTRO ESTRICTO EN MEMORIA (100% a prueba de fallos)
-        // Solo conservamos la caja si está ABIERTA y le pertenece a ESTE CAJERO
-        let misTurnosAbiertos = records.filter(r => 
-            r.estado === 'abierta' && 
-            r.cajero === usrReal
-        );
-
         if (misTurnosAbiertos.length > 0) {
-            let miTurnoPendiente = misTurnosAbiertos[0]; // Tomamos su turno más reciente
+            const rawTurno = misTurnosAbiertos[0];
+            // Aseguramos conservar siempre el ID real de PocketBase junto con sus acumulados
+            const miTurnoPendiente = {
+                ...(rawTurno.data || {}),
+                ...rawTurno,
+                id: rawTurno.id
+            };
 
-            // 3. Revisar si ya lo habíamos cargado en esta máquina para no molestarlo con mensajes
             let sesionLocal = localStorage.getItem("pos_sesion_activa");
-            let yaEstabaCargada = false;
-            
+            let yaEstabaEnEsteDispositivo = false;
             if (sesionLocal) {
                 try {
                     let parseada = JSON.parse(sesionLocal);
-                    // Validamos que el ID de la caja guardada coincida con el de la nube
-                    yaEstabaCargada = (parseada.id === miTurnoPendiente.id && parseada.cajero === usrReal);
-                } catch(e) {}
+                    yaEstabaEnEsteDispositivo = (parseada.id === miTurnoPendiente.id && parseada.cajero === usrReal);
+                } catch (e) {}
             }
 
-            if (yaEstabaCargada) {
-                // Carga directa sin preguntar
+            const sucActualLimpia = (typeof sucursalActual !== 'undefined' ? sucursalActual : '').trim();
+            const esMismaSucursal = !sucActualLimpia || !miTurnoPendiente.sucursal || miTurnoPendiente.sucursal === sucActualLimpia;
+
+            if (yaEstabaEnEsteDispositivo || esMismaSucursal) {
+                // Retoma automáticamente en el mismo equipo o en un equipo nuevo configurado en la misma sucursal
                 window.sesionCajaActual = miTurnoPendiente;
+                try { localStorage.setItem("pos_sesion_activa", JSON.stringify(miTurnoPendiente)); } catch (e) {}
             } else {
-                // 🌟 4. PREGUNTA DE CONTINUIDAD (Solo aparece una vez)
-                let continuar = confirm(`👋 Hola ${usrReal},\n\nTienes un turno abierto previamente en la sucursal "${miTurnoPendiente.sucursal}".\n\n¿Deseas CONTINUAR operando con este mismo turno?`);
-                
+                // Equipo nuevo configurado en otra sucursal: pregunta si quiere traerse su turno abierto
+                let continuar = confirm(
+                    `👋 Hola ${usrReal},\n\n` +
+                    `Tienes un turno abierto en la nube (Sucursal: "${miTurnoPendiente.sucursal}").\n\n` +
+                    `¿Deseas CONTINUAR donde te quedaste en este dispositivo?`
+                );
+
                 if (continuar) {
                     window.sesionCajaActual = miTurnoPendiente;
-                    localStorage.setItem("pos_sesion_activa", JSON.stringify(miTurnoPendiente));
+                    // Alineamos la sucursal del dispositivo nuevo con la del turno rescatado
+                    if (miTurnoPendiente.sucursal) {
+                        if (typeof sucursalActual !== 'undefined') sucursalActual = miTurnoPendiente.sucursal;
+                        window.sucursalActual = miTurnoPendiente.sucursal;
+                        try {
+                            localStorage.setItem('pos_sucursal_v1', miTurnoPendiente.sucursal);
+                            localStorage.setItem('pos_sucursal_actual', miTurnoPendiente.sucursal);
+                        } catch (e) {}
+                    }
+                    try { localStorage.setItem("pos_sesion_activa", JSON.stringify(miTurnoPendiente)); } catch (e) {}
                 } else {
-                    // Si dice que NO, lo dejamos sin caja para que la pantalla le exija iniciar una nueva
                     window.sesionCajaActual = null;
-                    localStorage.removeItem("pos_sesion_activa");
+                    try { localStorage.removeItem("pos_sesion_activa"); } catch (e) {}
                 }
             }
         } else {
-            // NINGUN TURNO ABIERTO PERTENECE A ESTE CAJERO (Limpia rastros de otros cajeros)
+            // Este cajero no tiene turno abierto en la nube
             window.sesionCajaActual = null;
-            localStorage.removeItem("pos_sesion_activa");
+            try { localStorage.removeItem("pos_sesion_activa"); } catch (e) {}
         }
     } catch (e) {
-        console.error("❌ Error general al sincronizar turno:", e);
-        
-        // Paracaídas Local: Solo entra si no hay internet Y si la caja pertenece a este usuario
+        console.error("❌ Error general al sincronizar turno (modo offline):", e);
+        // Paracaídas offline: solo conserva la caja local si pertenece a este mismo cajero
         let usrReal = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
         let sesionGuardada = localStorage.getItem("pos_sesion_activa");
         if (sesionGuardada) {
@@ -14165,10 +14311,11 @@ window.cargarSesionCajaActiva = async function() {
                 } else {
                     window.sesionCajaActual = null;
                 }
-            } catch(err) { window.sesionCajaActual = null; }
+            } catch (err) {
+                window.sesionCajaActual = null;
+            }
         }
     } finally {
-        // Disparamos la actualización visual para poner "ABIERTO 🟢" o "CERRADO 🔴"
         if (typeof window.actualizarIndicadorTurnoUI === 'function') {
             window.actualizarIndicadorTurnoUI();
         }
@@ -14231,6 +14378,14 @@ if (document.readyState === 'complete' || document.readyState === 'interactive')
 
 window.actualizarAcumuladorSesion = async function(tipo, monto_operacion) {
     if (!window.sesionCajaActual || !window.sesionCajaActual.id) return;
+    const usrActivo = typeof usuarioActual !== 'undefined' ? usuarioActual : '';
+    if (!usrActivo || window.sesionCajaActual.cajero !== usrActivo || window.sesionCajaActual.estado !== 'abierta') {
+        console.error("🚨 Bloqueado intento de acumular en caja ajena o cerrada:", {
+            cajaDe: window.sesionCajaActual.cajero,
+            usuarioActual: usrActivo
+        });
+        return;
+    }
     let cant = parseFloat(monto_operacion) || 0;
     if (cant <= 0) return;
 
@@ -20624,6 +20779,8 @@ window.construirGridDenominaciones = function() {
     }).join('');
 };
 // Termina el bloque de cortes de caja
+
+
 
 window.auditarCapacidadSaaS = async function() {
     console.log("🔍 Iniciando escaneo de capacidad de VENTAS en la nube...");
