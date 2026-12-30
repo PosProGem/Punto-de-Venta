@@ -21028,20 +21028,27 @@ window.verDesgloseSesionCorte = async function () {
         mapa.set(clave, { tipo, concepto, hora, monto, esIngreso, fechaMov, sucMov, esRespaldoFecha });
     };
 
+   const cajeroCorte = String(s.cajero || '').trim().toLowerCase();
+
     const coincideSesionORango = (raw, d, esCompra) => {
         const idSes = obtenerIdSes(raw, d);
-        if (idSes && idsSesion.has(idSes)) return { ok: true, respaldo: false };
+        // 1. Si trae id_sesion_caja, solo manda el ID exacto
+        if (idSes) {
+            return idsSesion.has(idSes) ? { ok: true, respaldo: false } : { ok: false };
+        }
 
-        // Respaldo para compras/movimientos sin id_sesion_caja: misma sucursal y dentro del horario de la sesión
+        // 2. Respaldo SOLO para registros sin id_sesion_caja (compras/movimientos viejos):
+        //    Exigir misma sucursal, mismo cajero y estar dentro del horario de apertura/cierre
         const sucMov = String(d.sucursal || '').trim().toLowerCase();
         if (sucCorte && sucMov && sucMov !== sucCorte) return { ok: false };
 
-        const tsMs = raw.created ? Date.parse(String(raw.created).replace(' ', 'T')) : 0;
-        const fechaMov = String(d.fecha || raw.created || '').slice(0, 10);
-        const enRangoTs = tsMs > 0 && aperturaMs > 0 && tsMs >= (aperturaMs - 60000) && tsMs <= (cierreMs + 60000);
-        const mismaFecha = fechaCorte && fechaMov === fechaCorte;
+        const cajeroMov = String(d.cajero || '').trim().toLowerCase();
+        if (cajeroCorte && cajeroMov && cajeroMov !== cajeroCorte) return { ok: false };
 
-        if ((esCompra || !idSes) && (enRangoTs || mismaFecha)) {
+        const tsMs = raw.created ? Date.parse(String(raw.created).replace(' ', 'T')) : 0;
+        const enRangoTs = tsMs > 0 && aperturaMs > 0 && tsMs >= (aperturaMs - 60000) && tsMs <= (cierreMs + 60000);
+
+        if (enRangoTs) {
             return { ok: true, respaldo: true };
         }
         return { ok: false };
