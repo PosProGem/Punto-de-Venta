@@ -7219,6 +7219,7 @@ window.finalizarCompra = async function() {
 
     let sucReal = String(typeof sucursalActual !== 'undefined' ? sucursalActual : "Matriz").replace(/📍/g, '').trim();
     let esPagoCredito = (met === "Credito" || met === "Crédito" || met.toLowerCase().includes("crédito"));
+    let idSesionActual = (window.sesionCorteEnCurso?.id || window.idSesionCajaActiva || "");
 
     if (!esInventarioInicial && esPagoCredito && !prov) {
         return alert("❌ Error: Para registrar una compra a CRÉDITO es obligatorio escribir el nombre del Proveedor.");
@@ -7227,7 +7228,7 @@ window.finalizarCompra = async function() {
     if (esInventarioInicial) {
         isGuardandoCompra = true;
         try {
-            await window.procesarGuardadoEInventario(totalCompra, "Inventario Inicial", { metodo: "Inventario Inicial", sucursal: sucReal });
+            await window.procesarGuardadoEInventario(totalCompra, "Inventario Inicial", { metodo: "Inventario Inicial", sucursal: sucReal, id_sesion_caja: idSesionActual });
             alert("✅ Inventario inicial cargado con éxito.");
         } catch (e) { console.error(e); } finally { isGuardandoCompra = false; }
     } else if (met === "Mixto") {
@@ -7235,20 +7236,24 @@ window.finalizarCompra = async function() {
     } else if (esPagoCredito) {
         isGuardandoCompra = true;
         try {
-            let metaPago = { metodo: met, es_credito: true, monto_credito: totalCompra, sucursal: sucReal };
+            let metaPago = { metodo: met, es_credito: true, monto_credito: totalCompra, sucursal: sucReal, id_sesion_caja: idSesionActual };
             await window.procesarGuardadoEInventario(totalCompra, met, metaPago);
             alert("✅ Compra a crédito registrada en la sucursal: " + sucReal);
         } catch (e) { console.error(e); } finally { isGuardandoCompra = false; }
     } else {
         isGuardandoCompra = true;
         try {
-            let metaPago = { metodo: met, sucursal: sucReal, cajas_afectadas: met === "Efectivo" ? { "Caja_Actual": totalCompra } : { "Banco_Directo": totalCompra } };
+            let metaPago = {
+                metodo: met,
+                sucursal: sucReal,
+                id_sesion_caja: idSesionActual,
+                cajas_afectadas: met === "Efectivo" ? { "Caja_Actual": totalCompra } : { "Banco_Directo": totalCompra }
+            };
             await window.procesarGuardadoEInventario(totalCompra, met, metaPago);
             alert("✅ Compra directa procesada en la sucursal: " + sucReal);
         } catch (e) { console.error(e); } finally { isGuardandoCompra = false; }
     }
 };
-
 // ====================================================================
 // 🛒 GUARDADO DE COMPRAS E INVENTARIO (CON RADAR DE ERRORES EN NUBE)
 // ====================================================================
@@ -7711,6 +7716,7 @@ window.guardarAjusteStock = async function() {
             }
 
             let stockDespuesReal = parseFloat(nuevoStock.toFixed(3));
+            let diferencia = parseFloat((stockDespuesReal - stockAntesReal).toFixed(3));
             if (Math.abs(diferencia) < 0.0005) {
     document.getElementById('modalAjusteStock').style.display = 'none';
     return;
@@ -11112,15 +11118,18 @@ window.registrarEnKardex = function(productoCod, productoNom, tipoMov, cantidad,
     let c_precio = parseFloat(parseFloat(precio || 0).toFixed(2)) || 0;
     let c_costo = parseFloat(parseFloat(costo || 0).toFixed(2)) || 0;
 
-    let idKardex = Date.now() + Math.floor(Math.random() * 1000);
+    const ahoraMs = Date.now();
+    let idKardex = `${ahoraMs}_${Math.floor(Math.random() * 100000)}`;
     let nuevoRegistro = {
         id: idKardex,
-        timestamp: Date.now(),
+        doc_id: idKardex,
+        timestamp: ahoraMs,
+        timestamp_ms: ahoraMs, // 👈 Evita el desfase de 1 hora en el orden del Kárdex
         fecha: (typeof getFechaLocal === 'function' ? getFechaLocal() : new Date().toISOString().split('T')[0]),
         hora: new Date().toLocaleTimeString(),
         
         // 🚀 GUARDAMOS EN LA BÓVEDA DEL MAESTRO
-        codigo: codigoFinal, 
+        codigo: String(codigoFinal), 
         nombre: productoNom || "Producto Desconocido", 
         tipo: tipoMov,
         
@@ -11141,11 +11150,18 @@ window.registrarEnKardex = function(productoCod, productoNom, tipoMov, cantidad,
     if (typeof pb !== 'undefined') {
         (async () => {
             try {
+                const miNegocioId = (pb.authStore && pb.authStore.model && pb.authStore.model.negocio_id)
+                    ? pb.authStore.model.negocio_id
+                    : localStorage.getItem('pos_negocio_id_saas');
+
                 let kardexNube = { 
+                    negocio_id: miNegocioId,
                     doc_id: String(idKardex),
+                    stock_antes: c_stockAntes,
+                    stock_despues: c_stockDespues,
                     data: nuevoRegistro
                 };
-                await pb.collection("kardex").create(kardexNube);
+                await pb.collection("kardex").create(kardexNube, { requestKey: null });
             } catch(e) {
                 console.warn("❌ Error guardando Kardex en PocketBase:", e);
             }
@@ -11157,7 +11173,6 @@ window.registrarEnKardex = function(productoCod, productoNom, tipoMov, cantidad,
         db.collection("kardex").doc(String(idKardex)).set(nuevoRegistro).catch(e => console.error("❌ Error guardando Kardex en Nube:", e));
     }
 };
-
 // =========================================================================
 // 📊 RENDERIZADO PASIVO DEL KARDEX (NO ALTERA PESTAÑAS)
 // =========================================================================
@@ -20964,174 +20979,127 @@ window.cerrarCajaRemotaAdmin = function(idx) {
     }
 };
 
-window.verDesgloseSesionCorte = async function() {
+window.verDesgloseSesionCorte = async function () {
     const s = window.sesionCorteEnCurso;
     const box = document.getElementById('corte_desglose_detalle');
     if (!s || !box) return;
 
-    box.innerHTML = '<div style="color:#666;">⏳ Cargando gastos, retiros e ingresos...</div>';
+    box.innerHTML = '<div style="color:#666;">⏳ Cargando movimientos y compras...</div>';
 
-    const coleccionesGastos = ['gastos', 'movimientos_caja', 'caja_movimientos', 'egresos', 'retiros'];
+    const coleccionesGastos = ['movimientos']; // ✅ Solo la colección real (sin 404)
     const coleccionesCompras = ['compras'];
     const nid = (typeof window.obtenerNegocioIdAdmin === 'function')
         ? window.obtenerNegocioIdAdmin()
         : (localStorage.getItem('pos_negocio_id_saas') || localStorage.getItem('pos_negocio_id') || '');
 
     const idsSesion = new Set(
-        [s.id, s.id_sesion_caja, s.doc_id]
-            .map(v => String(v || '').trim())
-            .filter(Boolean)
+        [s.id, s.id_sesion_caja, s.doc_id].map(y => String(y || '').trim()).filter(Boolean)
     );
-    const fechaCorte = String(s.fecha || s.fecha_apertura || '').slice(0, 10);
+    const fechaCorte = String(s.fecha_apertura || s.created || '').slice(0, 10);
     const sucCorte = String(s.sucursal || '').trim().toLowerCase();
+    const aperturaMs = s.fecha_apertura ? Date.parse(String(s.fecha_apertura).replace(' ', 'T')) : 0;
+    const cierreMs = s.fecha_cierre ? Date.parse(String(s.fecha_cierre).replace(' ', 'T')) : Date.now();
 
-    const extraerIdSesion = (r, d) => String(
-        d.id_sesion_caja || r.id_sesion_caja ||
-        d.sesion_id || d.id_turno || d.turno_id || d.caja_sesion_id || ''
-    ).trim();
+    const obtenerIdSes = (raw, d) =>
+        String(d.id_sesion_caja || raw.id_sesion_caja || d.sesion_id || d.id_sesion || d.caja_sesion_id || '').trim();
 
-    const mapaMovs = new Map();
-    const agregarMov = (col, r, esCompra = false, esRespaldoFecha = false) => {
-        const d = (r && r.data && typeof r.data === 'object') ? r.data : (r || {});
-        const idSes = extraerIdSesion(r, d);
-        const docKey = String(d.doc_id || r.doc_id || d.id || r.id || '').trim();
+    const mapa = new Map();
+    const agregar = (col, raw, esCompra = false, esRespaldoFecha = false) => {
+        const d = (raw && raw.data && typeof raw.data === 'object') ? raw.data : (raw || {});
+        const docId = String(d.doc_id || raw.doc_id || d.id || raw.id || '').trim();
         const montoRaw = esCompra ? (d.total ?? d.monto ?? 0) : (d.monto ?? d.total ?? 0);
         const monto = parseFloat(montoRaw) || 0;
+
         if (monto === 0 && !d.concepto && !d.motivo && !d.proveedor) return;
 
-        const fechaMov = String(d.fecha || r.created || '').slice(0, 10);
+        const fechaMov = String(d.fecha || raw.created || '').slice(0, 10);
         const sucMov = String(d.sucursal || '').trim().toLowerCase();
         const tipo = esCompra ? 'Compra' : (d.tipo || col);
         const concepto = esCompra
-            ? (d.proveedor || d.concepto || d.nota || 'Compra en efectivo')
-            : (d.concepto || d.motivo || d.descripcion || d.detalle || 'Sin concepto');
-        const hora = d.hora || (r.created ? new Date(r.created).toLocaleTimeString() : '');
+            ? (d.proveedor || d.concepto || (d.items?.[0]?.nom) || 'Compra')
+            : (d.concepto || d.motivo || d.descripcion || d.nota || 'Movimiento');
+        const hora = d.hora || (raw.created ? new Date(raw.created).toLocaleTimeString() : '');
         const esIngreso = !esCompra && /ingreso|entrada|abono/i.test(String(tipo));
+        const clave = docId || `${col}|${fechaMov}|${hora}|${concepto}|${monto}`;
 
-        const key = docKey || `${col}|${fechaMov}|${hora}|${concepto}|${monto}`;
-        const previo = mapaMovs.get(key);
+        const previo = mapa.get(clave);
         if (previo && !previo.esRespaldoFecha) return;
 
-        mapaMovs.set(key, {
-            tipo,
-            concepto,
-            hora,
-            monto,
-            esIngreso,
-            fechaMov,
-            sucMov,
-            idSes,
-            esRespaldoFecha
-        });
+        mapa.set(clave, { tipo, concepto, hora, monto, esIngreso, fechaMov, sucMov, esRespaldoFecha });
+    };
+
+    const coincideSesionORango = (raw, d, esCompra) => {
+        const idSes = obtenerIdSes(raw, d);
+        if (idSes && idsSesion.has(idSes)) return { ok: true, respaldo: false };
+
+        // Respaldo para compras/movimientos sin id_sesion_caja: misma sucursal y dentro del horario de la sesión
+        const sucMov = String(d.sucursal || '').trim().toLowerCase();
+        if (sucCorte && sucMov && sucMov !== sucCorte) return { ok: false };
+
+        const tsMs = raw.created ? Date.parse(String(raw.created).replace(' ', 'T')) : 0;
+        const fechaMov = String(d.fecha || raw.created || '').slice(0, 10);
+        const enRangoTs = tsMs > 0 && aperturaMs > 0 && tsMs >= (aperturaMs - 60000) && tsMs <= (cierreMs + 60000);
+        const mismaFecha = fechaCorte && fechaMov === fechaCorte;
+
+        if ((esCompra || !idSes) && (enRangoTs || mismaFecha)) {
+            return { ok: true, respaldo: true };
+        }
+        return { ok: false };
     };
 
     try {
-        // 1. Nube (PocketBase): traer por negocio/fecha si es posible y filtrar en cliente para evitar fallos de schema
-        if (typeof pb !== 'undefined' && navigator.onLine && idsSesion.size > 0) {
-            const cols = [
-                ...coleccionesGastos.map(c => ({ col: c, esCompra: false })),
-                ...coleccionesCompras.map(c => ({ col: c, esCompra: true }))
+        if (typeof pb !== 'undefined' && navigator.onLine) {
+            const lista = [
+                ...coleccionesGastos.map(col => ({ col, esCompra: false })),
+                ...coleccionesCompras.map(col => ({ col, esCompra: true }))
             ];
-
-            for (const { col, esCompra } of cols) {
+            for (const { col, esCompra } of lista) {
                 try {
                     const filtros = [];
                     if (nid) filtros.push(`negocio_id = "${String(nid).replace(/"/g, '\\"')}"`);
                     if (fechaCorte) filtros.push(`created >= "${fechaCorte} 00:00:00"`);
-
-                    const recs = await pb.collection(col).getFullList({
+                    const res = await pb.collection(col).getFullList({
                         ...(filtros.length ? { filter: filtros.join(' && ') } : {}),
                         sort: '-created',
                         requestKey: null
                     });
-
-                    for (const r of recs) {
-                        const d = (r.data && typeof r.data === 'object') ? r.data : r;
-                        const idSes = extraerIdSesion(r, d);
-                        if (idsSesion.has(idSes)) {
-                            agregarMov(col, r, esCompra, false);
-                        }
+                    for (const item of res) {
+                        const d = (item.data && typeof item.data === 'object') ? item.data : item;
+                        const match = coincideSesionORango(item, d, esCompra);
+                        if (match.ok) agregar(col, item, esCompra, match.respaldo);
                     }
-                } catch (_) {}
+                } catch (e) {}
             }
         }
 
-        // 2. Respaldo local (IndexedDB): siempre revisar por si hay offline o aún no subió
-        if (window.dbLocal) {
-            const cols = [
-                ...coleccionesGastos.map(c => ({ col: c, esCompra: false })),
-                ...coleccionesCompras.map(c => ({ col: c, esCompra: true }))
-            ];
-            for (const { col, esCompra } of cols) {
-                const tbl = dbLocal[col];
-                if (!tbl || typeof tbl.toArray !== 'function') continue;
-                const rows = await tbl.toArray().catch(() => []);
-                for (const r of rows) {
-                    const d = (r && r.data && typeof r.data === 'object') ? r.data : r;
-                    const idSes = extraerIdSesion(r, d);
-                    if (idsSesion.has(idSes)) {
-                        agregarMov(col, r, esCompra, false);
-                    }
-                }
-            }
-        }
-
-        let movimientos = Array.from(mapaMovs.values());
-        let modoRespaldo = false;
-
-        // 3. Si no hay ligados por id_sesion_caja, buscar por fecha + sucursal (sin mezclar con otros turnos si se puede)
-        if (!movimientos.length && fechaCorte && window.dbLocal) {
-            for (const col of coleccionesGastos) {
-                const tbl = dbLocal[col];
-                if (!tbl || typeof tbl.toArray !== 'function') continue;
-                const rows = await tbl.toArray().catch(() => []);
-                for (const r of rows) {
-                    const d = (r && r.data && typeof r.data === 'object') ? r.data : r;
-                    const fMov = String(d.fecha || r.created || '').slice(0, 10);
-                    const sMov = String(d.sucursal || '').trim().toLowerCase();
-                    if (fMov === fechaCorte && (!sucCorte || !sMov || sMov === sucCorte)) {
-                        agregarMov(col, r, false, true);
-                    }
-                }
-            }
-            movimientos = Array.from(mapaMovs.values());
-            modoRespaldo = movimientos.length > 0;
-        }
-
+        const movimientos = Array.from(mapa.values());
         if (!movimientos.length) {
-            box.innerHTML = `<div style="color:#777; padding:6px;">No se encontraron gastos, retiros ni compras ligados a este <b>id_sesion_caja</b> (${Array.from(idsSesion).join(', ') || 'sin ID'}).</div>`;
+            box.innerHTML = `<div style="color:#666;">Sin gastos, retiros ni compras registradas para esta sesión (${Array.from(idsSesion).join(', ') || 'sin ID'}).</div>`;
             return;
         }
 
-        const filas = movimientos.map(m => {
+        const htmlItems = movimientos.map(m => {
             const color = m.esIngreso ? '#0f5132' : '#842029';
             const signo = m.esIngreso ? '+' : '-';
-            const tagSinLiga = m.esRespaldoFecha
-                ? ' <span style="font-size:10px; color:#856404; background:#fff3cd; padding:1px 5px; border-radius:4px;">sin id_sesion_caja</span>'
-                : '';
+            const tag = m.esRespaldoFecha ? ' <span style="font-size:10px;color:#64748b;">(por fecha/sucursal)</span>' : '';
             return `
                 <div style="display:flex; justify-content:space-between; align-items:center; padding:5px 0; border-bottom:1px dashed #ddd;">
                     <div>
-                        <span style="font-weight:bold; color:${color};">[${m.tipo}]</span>
-                        <span>${m.concepto}</span>${tagSinLiga}
-                        <div style="font-size:10px; color:#666;">${m.fechaMov || ''} ${m.hora}</div>
+                        <span style="font-weight:bold; color:${color};">${m.tipo}:</span>
+                        ${m.concepto}${tag}
+                        <div style="font-size:11px; color:#666;">${m.fechaMov || ''} ${m.hora}</div>
                     </div>
-                    <b style="color:${color}; white-space:nowrap;">${signo}$${Math.abs(m.monto).toFixed(2)}</b>
+                    <div style="font-weight:bold; color:${color};">${signo}$${Math.abs(m.monto).toFixed(2)}</div>
                 </div>
             `;
         }).join('');
 
-        const aviso = modoRespaldo
-            ? '<div style="background:#fff3cd; color:#664d03; padding:6px 8px; border-radius:6px; margin-bottom:6px; font-size:12px;">Mostrando movimientos de la fecha/sucursal sin <b>id_sesion_caja</b> ligado.</div>'
-            : `<div style="background:#f1f3f5; padding:6px 8px; border-radius:6px; margin-bottom:6px;">Movimientos encontrados: <b>${movimientos.length}</b></div>`;
-
-        box.innerHTML = `${aviso}${filas}`;
-    } catch (e) {
-        console.error('❌ Error cargando gastos/movimientos:', e);
-        box.innerHTML = '<div style="color:#b02a37;">⚠️ No se pudo cargar el desglose.</div>';
+        box.innerHTML = `<div style="margin-bottom:6px; font-size:12px;">Movimientos y compras encontrados: <b>${movimientos.length}</b></div>${htmlItems}`;
+    } catch (err) {
+        console.error('Error cargando desglose de corte:', err);
+        box.innerHTML = '<div style="color:#842029;">Error al cargar el desglose del corte.</div>';
     }
 };
-
 window.corregirFondoInicialCorte = async function() {
     const s = window.sesionCorteEnCurso;
     if (!s) return;
@@ -21344,7 +21312,112 @@ window.construirGridDenominaciones = function() {
     }).join('');
 };
 // Termina el bloque de cortes de caja
+window.validarRelojSeguro = async function () {
+    const TOLERANCIA_MS = 15 * 60 * 1000; // 15 min de margen para evitar falsos positivos
+    const ahoraLocal = Date.now();
+    let bloqueado = false;
+    let motivo = '';
+    let serverMs = 0;
 
+    // 1. VALIDACIÓN ONLINE (lee campo "updated" de PocketBase, sin depender del header Date)
+    if (navigator.onLine && typeof pb !== 'undefined' && pb.authStore?.isValid) {
+        const negId = (pb.authStore?.model?.negocio_id || pb.authStore?.record?.negocio_id)
+            || localStorage.getItem('pos_negocio_id_saas') || '';
+        const filtro = negId ? `negocio_id="${negId}"` : '';
+
+        for (const col of ['kardex', 'inventario']) {
+            try {
+                const res = await pb.collection(col).getList(1, 1, {
+                    sort: '-updated',
+                    filter: filtro,
+                    fields: 'id,updated',
+                    requestKey: null
+                });
+                const item = res.items?.[0];
+                if (item && item.updated) {
+                    const parsed = Date.parse(item.updated.replace(' ', 'T'));
+                    if (!isNaN(parsed) && parsed > 1700000000000) {
+                        serverMs = Math.max(serverMs, parsed);
+                        break; // Con una colección válida es suficiente
+                    }
+                }
+            } catch (e) {
+                // Si una colección falla o no hay red, intentamos la siguiente sin bloquear
+            }
+        }
+
+        if (serverMs > 0) {
+            if (ahoraLocal < (serverMs - TOLERANCIA_MS)) {
+                bloqueado = true;
+                const min = Math.round((serverMs - ahoraLocal) / 60000);
+                motivo = `La fecha u hora de tu dispositivo está atrasada aproximadamente ${min} minutos respecto a la nube.`;
+            } else {
+                const maxPrevio = Number(localStorage.getItem('pos_max_ts_visto') || 0);
+                const nuevaMarca = Math.max(maxPrevio, serverMs, ahoraLocal);
+                localStorage.setItem('pos_max_ts_visto', String(nuevaMarca));
+            }
+        }
+    }
+
+    // 2. VALIDACIÓN OFFLINE (solo si no hubo respuesta online y el reloj retrocedió)
+    if (!bloqueado && serverMs === 0) {
+        const maxVisto = Number(localStorage.getItem('pos_max_ts_visto') || 0);
+        if (maxVisto > 0 && ahoraLocal < (maxVisto - TOLERANCIA_MS)) {
+            bloqueado = true;
+            motivo = 'Se detectó que la fecha u hora del dispositivo se atrasó respecto al último uso registrado.';
+        } else if (ahoraLocal > maxVisto) {
+            localStorage.setItem('pos_max_ts_visto', String(ahoraLocal));
+        }
+    }
+
+    // 3. SI ESTÁ BLOQUEADO: mostrar pantalla y detener uso
+    let overlay = document.getElementById('bloqueo-reloj-overlay');
+    if (bloqueado) {
+        if (!overlay) {
+            overlay = document.createElement('div');
+            overlay.id = 'bloqueo-reloj-overlay';
+            overlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(15,23,42,0.97);color:#fff;display:flex;align-items:center;justify-content:center;padding:20px;text-align:center;font-family:system-ui,sans-serif;overflow-y:auto;';
+            overlay.innerHTML = `
+                <div style="max-width:440px;width:100%;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px;box-shadow:0 20px 40px rgba(0,0,0,0.4);">
+                    <div style="font-size:38px;margin-bottom:10px;">🕒</div>
+                    <h2 style="margin:0 0 8px;font-size:20px;">Fecha u hora incorrecta</h2>
+                    <p id="bloqueo-reloj-msg" style="margin:0 0 16px;font-size:14px;line-height:1.45;color:#cbd5e1;"></p>
+                    <div style="background:#0f172a;border:1px solid #334155;border-radius:12px;padding:14px 16px;text-align:left;margin-bottom:18px;">
+                        <div style="font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:10px;text-transform:uppercase;letter-spacing:0.4px;">
+                            Revisa en este orden (de lo más común a lo menos común):
+                        </div>
+                        <ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.55;color:#cbd5e1;">
+                            <li style="margin-bottom:6px;"><b>Fecha y hora en modo manual:</b> Activa la opción <i>"Fecha y hora automáticas"</i> en los ajustes de tu celular o computadora.</li>
+                            <li style="margin-bottom:6px;"><b>Zona horaria equivocada:</b> Activa <i>"Zona horaria automática"</i> o selecciona la de tu estado/ciudad real (no ajustes la hora a mano).</li>
+                            <li style="margin-bottom:6px;"><b>Cambio de horario de verano:</b> Si tu ciudad cambió o no cambió de horario, activa la actualización automática para que se sincronice.</li>
+                            <li style="margin-bottom:6px;"><b>Batería descargada o reinicio (PC/Tablet):</b> Si el equipo se quedó sin batería o se apagó de golpe, conéctalo a internet y sincroniza el reloj del sistema.</li>
+                            <li style="margin-bottom:6px;"><b>Navegador o app abierta por días:</b> Cierra y vuelve a abrir el navegador/POS después de corregir la hora del sistema.</li>
+                            <li><b>Ajuste manual por error o VPN:</b> Si usas una VPN o cambiaste la fecha para otra app, desactívala o regresa a la fecha actual.</li>
+                        </ol>
+                    </div>
+                    <button id="btn-reintentar-reloj" style="background:#10b981;color:#fff;border:none;border-radius:10px;padding:12px 20px;font-weight:600;cursor:pointer;width:100%;font-size:14px;">
+                        Ya lo corregí, reintentar
+                    </button>
+                </div>
+            `;
+            document.body.appendChild(overlay);
+            overlay.querySelector('#btn-reintentar-reloj').onclick = () => window.validarRelojSeguro();
+        }
+        overlay.querySelector('#bloqueo-reloj-msg').textContent = motivo;
+        overlay.style.display = 'flex';
+        return false;
+    }
+
+    if (overlay) overlay.style.display = 'none';
+    return true;
+};
+
+// Disparadores automáticos
+window.validarRelojSeguro();
+window.addEventListener('online', () => window.validarRelojSeguro());
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') window.validarRelojSeguro();
+});  //termina validar relog seguro
 
 
 window.auditarCapacidadSaaS = async function() {
