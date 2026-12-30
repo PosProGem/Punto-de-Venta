@@ -940,8 +940,10 @@ window.recalcularKardexCalculadoLocal = async function(codigoFiltro = null, sucu
                 if (window.dbLocal?.productos) await dbLocal.productos.put(window.inv[cod]).catch(() => {});
                 try { localStorage.setItem("pos_precision_v6", JSON.stringify(window.inv)); } catch (_) {}
 
-                const { pb_id, sync_pendiente, ...restoP } = window.inv[cod];
+                const { pb_id, sync_pendiente, stock_pendiente, _syncEnVuelo, ...restoP } = window.inv[cod];
                 const dataP = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(restoP) : restoP;
+                if (window.inv[cod]._ult_ventas) dataP._ult_ventas = window.inv[cod]._ult_ventas;
+                if (window.inv[cod]._ult_compras) dataP._ult_compras = window.inv[cod]._ult_compras;
                 if (pb_id && pb_id.length === 15) {
                     await pb.collection('inventario').update(pb_id, { negocio_id: negocioId, doc_id: cod, data: dataP }, { requestKey: null }).catch(() => {});
                 }
@@ -1056,28 +1058,37 @@ setTimeout(() => {
 
     const renderOriginal = window.renderizarFilasKardex;
     window.renderizarFilasKardex = function(lista) {
-        const res = renderOriginal.apply(this, arguments);
-        const filas = document.querySelectorAll('#kardex-tab tbody tr');
+        // Dentro del wrapper de window.renderizarFilasKardex = function(lista) { ...
+const res = renderOriginal.apply(this, arguments);
+const filas = document.querySelectorAll('#kardex-tab tbody tr');
 
-        filas.forEach((tr, idx) => {
-            const mov = Array.isArray(lista) ? lista[idx] : null;
-            if (!mov || !mov.calculado_local) return;
+let dataIdx = 0;
+filas.forEach((tr) => {
+    // Saltar filas de banner/encabezado como "Vista: Detalle de Movimientos"
+    if (!tr.cells || tr.cells.length < 5) return;
 
-            const celdaMov = tr.cells && tr.cells[2]; // Columna "Movimiento"
-            if (celdaMov && !celdaMov.querySelector('.badge-calculado-local')) {
-                celdaMov.insertAdjacentHTML(
-                    'beforeend',
-                    `<div class="badge-calculado-local" style="margin-top:4px;">
-                        <span style="background:#fff3cd; color:#856404; border:1px solid #ffeeba; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:bold;">
-                            🧮 Calculado local
-                        </span>
-                    </div>`
-                );
-            }
-        });
+    const attrIdx = tr.getAttribute('data-kardex-idx');
+    const idxReal = attrIdx !== null ? parseInt(attrIdx, 10) : dataIdx;
+    dataIdx++;
 
-        return res;
-    };
+    const mov = Array.isArray(lista) ? lista[idxReal] : null;
+    if (!mov || !mov.calculado_local) return;
+
+    const celdaMov = tr.cells[2]; // Columna "Movimiento"
+    if (celdaMov && !celdaMov.querySelector('.badge-calculado-local')) {
+        celdaMov.insertAdjacentHTML(
+            'beforeend',
+            `<div class="badge-calculado-local" style="margin-top:4px;">
+                <span style="background:#fff3cd; color:#856404; border:1px solid #ffeeba; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:bold;">
+                    🧮 Calculado local
+                </span>
+            </div>`
+        );
+    }
+});
+
+return res;
+}; 
 })();
 // 2. La fórmula matemática mejorada (Ahora detecta stock en 0 o negativos)
 window.evaluarRiesgoAgotamiento = function(productoId, stockActual) {
@@ -1946,7 +1957,14 @@ async function ejecutarFiltradoKardex() {
         if (!coincideTipo(k.tipo, filtroNorm)) return false;
         if (tsIni !== null && k._ts < tsIni) return false;
         if (tsFin !== null && k._ts > tsFin) return false;
-        if (terms.length > 0 && !terms.every(t => (k._txt || '').includes(t))) return false;
+        if (terms.length > 0) {
+            const esCodigoCorto = terms.length === 1 && /^\d{1,5}$/.test(terms[0]);
+            if (esCodigoCorto) {
+                if (String(k.codigo || '').trim().toLowerCase() !== terms[0]) return false;
+            } else {
+                if (!terms.every(t => (k._txt || '').includes(t))) return false;
+            }
+        }
         return true;
     });
 
@@ -5246,7 +5264,7 @@ window.guardarSesionCajaLocal = function(sesion) {
 //Complemento Caja Abierta sin internet
 window.hidratarSesionCajaLocal = function(usr, suc) {
     const cajeroObj = String(usr || '').trim().toLowerCase();
-    const sucObj = String(suc || '').trim().toLowerCase();
+    const sucObj = String(suc || '').replace(/📍/g, '').trim().toLowerCase();
     if (!cajeroObj) return null;
 
     const candidatos = [];
@@ -5260,15 +5278,19 @@ window.hidratarSesionCajaLocal = function(usr, suc) {
     };
 
     leerClave(`pos_sesion_caja_${cajeroObj}_${sucObj}`);
+    leerClave('pos_sesion_activa');
     leerClave('pos_sesion_caja_activa_v1');
     if (window.sesionCorteEnCurso && typeof window.sesionCorteEnCurso === 'object') {
         candidatos.push(window.sesionCorteEnCurso);
     }
+    if (window.sesionCajaActual && typeof window.sesionCajaActual === 'object') {
+        candidatos.push(window.sesionCajaActual);
+    }
 
     for (const s of candidatos) {
         const cajeroS = String(s.cajero || '').trim().toLowerCase();
-        const sucS = String(s.sucursal || '').trim().toLowerCase();
-        const estadoS = String(s.estado || '').trim().toLowerCase();
+        const sucS = String(s.sucursal || '').replace(/📍/g, '').trim().toLowerCase();
+        const estadoS = String(s.estado || 'abierta').trim().toLowerCase();
         const cerrada = Boolean(s.cerrada || s.fecha_cierre);
 
         if (
@@ -5299,15 +5321,17 @@ window.confirmarVenta = async function(cambioFinal = 0) {
     const sucValidar = typeof sucursalActual !== 'undefined' ? sucursalActual : '';
 
     let sesionValida = window.sesionCajaActual;
+    const normTxt = (v) => String(v || '').replace(/📍/g, '').trim().toLowerCase();
     const esValida = (s) => Boolean(
         s &&
         s.id &&
-        s.estado === 'abierta' &&
+        normTxt(s.estado || 'abierta') === 'abierta' &&
         !s.cerrada &&
         !s.fecha_cierre &&
-        String(s.cajero || '').trim() === String(usrValidar || '').trim() &&
-        (!sucValidar || !s.sucursal || String(s.sucursal).trim() === String(sucValidar).trim())
+        normTxt(s.cajero) === normTxt(usrValidar) &&
+        (!sucValidar || !s.sucursal || normTxt(s.sucursal) === normTxt(sucValidar))
     );
+        
 
     if (!esValida(sesionValida) && typeof window.hidratarSesionCajaLocal === 'function') {
         const recuperada = window.hidratarSesionCajaLocal(usrValidar, sucValidar);
@@ -5466,7 +5490,8 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                     }
                     pLoc.ventas_mes_actual = (parseFloat(pLoc.ventas_mes_actual) || 0) + parseFloat(itemA.can);
                     pLoc.updatedAt = ahoraMovMs;
-                    pLoc.sync_pendiente = true;
+                    pLoc.sync_pendiente = esOfflineVenta;
+                    pLoc._syncEnVuelo = !esOfflineVenta ? ahoraMovMs : 0;
 
                     productosModificadosMap.set(String(itemA.cod), pLoc);
                 }
@@ -5535,9 +5560,12 @@ window.confirmarVenta = async function(cambioFinal = 0) {
                         promosParaActualizar[idPromoUnico] = { promo: promoActiva, usosNuevos: 0 };
                     }
                     promosParaActualizar[idPromoUnico].usosNuevos += cantidadUsada;
+                    
                     promoActiva.usadas = (promoActiva.usadas || 0) + cantidadUsada;
                 }
             }
+
+            
 
             let subCobrado = s;
             let printName = (x.nom || 'Producto').substring(0, 15);
@@ -5713,7 +5741,16 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
             if (typeof requestIdleCallback === 'function') requestIdleCallback(guardarRespaldoLS, { timeout: 2500 });
             else setTimeout(guardarRespaldoLS, 500);
 
-            if (typeof pb === 'undefined' || !navigator.onLine) return;
+            if (typeof pb === 'undefined' || !navigator.onLine) {
+                for (const pLoc of productosModificadosMap.values()) {
+                    pLoc.sync_pendiente = true;
+                    pLoc._syncEnVuelo = 0;
+                }
+                if (window.dbLocal?.productos && productosModificadosMap.size > 0) {
+                    await dbLocal.productos.bulkPut(Array.from(productosModificadosMap.values())).catch(() => {});
+                }
+                return;
+            }
 
             try {
                 const { sync_pendiente, pb_record_id, ...ventaLimpia } = nuevaVenta;
@@ -5733,7 +5770,11 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
 
             for (const cred of creditosParaSincronizar) {
                 try {
-                    let provNube = await pb.collection('clientes').getFirstListItem(`doc_id="${cred.telCliente}"`, { requestKey: null });
+                    const telEsc = String(cred.telCliente).replace(/"/g, '\\"');
+const filtroCli = miNegocioId
+    ? `negocio_id = "${miNegocioId}" && doc_id = "${telEsc}"`
+    : `doc_id = "${telEsc}"`;
+let provNube = await pb.collection('clientes').getFirstListItem(filtroCli, { requestKey: null });
                     provNube.data.saldo = parseFloat(((parseFloat(provNube.data.saldo) || 0) + cred.montoDeuda).toFixed(2));
                     if (!Array.isArray(provNube.data.historial)) provNube.data.historial = [];
                     provNube.data.historial.push(cred.nuevoHistorialCargo);
@@ -5793,8 +5834,9 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
                             let dataInvLimpia = typeof limpiarProductoParaNube === 'function'
                                 ? limpiarProductoParaNube(pNube.data)
                                 : pNube.data;
-                            // Conservamos _ult_ventas aunque limpiarProductoParaNube filtre propiedades extra
+                            // Conservamos ambos candados idempotentes (ventas y compras)
                             dataInvLimpia._ult_ventas = pNube.data._ult_ventas;
+                            if (pNube.data._ult_compras) dataInvLimpia._ult_compras = pNube.data._ult_compras;
 
                             await pb.collection('inventario').update(pNube.id, { data: dataInvLimpia }, { requestKey: null });
                         }
@@ -5803,14 +5845,16 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
                             pLoc.stock[suc] = pNube.data.stock[suc];
                             pLoc.pb_id = pNube.id;
                             pLoc.sync_pendiente = false;
+                            pLoc._syncEnVuelo = 0;
                             if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
                         }
                     } else if (pLoc) {
-                        const { pb_id, sync_pendiente, ...restoLoc } = pLoc;
+                        const { pb_id, sync_pendiente, stock_pendiente, _syncEnVuelo, ...restoLoc } = pLoc;
                         let dataCreacion = typeof limpiarProductoParaNube === 'function'
                             ? limpiarProductoParaNube(restoLoc)
                             : restoLoc;
                         dataCreacion._ult_ventas = [String(idVentaNueva)];
+                        if (pLoc._ult_compras) dataCreacion._ult_compras = pLoc._ult_compras;
                         let creado = await pb.collection('inventario').create({
                             doc_id: String(codItem),
                             data: dataCreacion,
@@ -5818,9 +5862,18 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
                         }, { requestKey: null });
                         pLoc.pb_id = creado.id;
                         pLoc.sync_pendiente = false;
+                        pLoc.stock_pendiente = false;
+                        pLoc._syncEnVuelo = 0;
                         if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
                     }
                 } catch (e) {
+                    let pFallido = inv[codItem];
+                    if (pFallido) {
+                        pFallido.sync_pendiente = true;
+                        pFallido.stock_pendiente = true;
+                        pFallido._syncEnVuelo = 0;
+                        if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pFallido).catch(() => {});
+                    }
                     console.warn("⚠️ Stock pendiente offline:", e);
                 }
             }
@@ -5849,6 +5902,9 @@ if (typeof window.actualizarAcumuladorSesion === 'function') {
                 } catch (e) {
                     console.warn("⚠️ Falló actualización de promoción en nube:", e);
                 }
+            }
+            if (navigator.onLine && typeof window.recalcularKardexCalculadoLocal === 'function') {
+                setTimeout(() => window.recalcularKardexCalculadoLocal(), 1200);
             }
         }, 20);
 
@@ -7241,7 +7297,9 @@ window.procesarGuardadoEInventario = async function(totalCompra, metodoNombre, m
 
                             maestroComp.stock[suc] = stockDespuesComp;
                             maestroComp.updatedAt = ahoraMs;
-                            maestroComp.sync_pendiente = true;
+                            maestroComp.sync_pendiente = esOfflineCompra;
+                            maestroComp.stock_pendiente = esOfflineCompra;
+                            maestroComp._syncEnVuelo = !esOfflineCompra ? ahoraMs : 0;
                             productosAfectados.add(codRealComp);
 
                             const idKComp = `${ahoraMs}_${Math.floor(Math.random() * 1000)}`;
@@ -7526,40 +7584,57 @@ window.procesarGuardadoEInventario = async function(totalCompra, metodoNombre, m
                     const pLoc = inv[codSync];
                     if (!pLoc) continue;
                     try {
-                        const codEsc = codSync.replace(/"/g, '\\"');
-                        const filtro = miNegocioId ? `negocio_id="${miNegocioId}" && doc_id="${codEsc}"` : `doc_id="${codEsc}"`;
-                        const pNube = await pb.collection("inventario").getFirstListItem(filtro, { requestKey: null }).catch(() => null);
+    const codEsc = codSync.replace(/"/g, '\\"');
+    const filtro = miNegocioId ? `negocio_id="${miNegocioId}" && doc_id="${codEsc}"` : `doc_id="${codEsc}"`;
+    const pNube = await pb.collection("inventario").getFirstListItem(filtro, { requestKey: null }).catch(() => null);
 
-                        if (pNube && pNube.data) {
-                            if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
-                            if (deltaSumar > 0) {
-                                pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) + deltaSumar).toFixed(3));
-                            }
-                            if (pLoc.cos !== undefined) pNube.data.cos = pLoc.cos;
-                            if (pLoc.cos_promedio !== undefined) pNube.data.cos_promedio = pLoc.cos_promedio;
-                            if (pLoc.iva !== undefined) pNube.data.iva = pLoc.iva;
-                            if (pLoc.pv !== undefined) pNube.data.pv = pLoc.pv;
-                            if (pLoc.pre_sucursales) pNube.data.pre_sucursales = pLoc.pre_sucursales;
-                            pNube.data.updatedAt = Date.now();
+    if (pNube && pNube.data) {
+        if (!pNube.data.stock || typeof pNube.data.stock !== 'object') pNube.data.stock = {};
+        const ultCompras = Array.isArray(pNube.data._ult_compras) ? pNube.data._ult_compras : [];
+        const yaSumada = ultCompras.includes(String(idCompra));
 
-                            const dataLimpia = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(pNube.data) : pNube.data;
-                            await pb.collection("inventario").update(pNube.id, { data: dataLimpia, negocio_id: miNegocioId }, { requestKey: null });
+        if (!yaSumada && deltaSumar > 0) {
+            pNube.data.stock[suc] = parseFloat(((parseFloat(pNube.data.stock[suc]) || 0) + deltaSumar).toFixed(3));
+            pNube.data._ult_compras = [String(idCompra), ...ultCompras].slice(0, 15);
+        }
 
-                            if (deltaSumar > 0) pLoc.stock[suc] = pNube.data.stock[suc];
-                            pLoc.pb_id = pNube.id;
-                            pLoc.sync_pendiente = false;
-                        } else {
-                            const { pb_id, sync_pendiente, ...resto } = pLoc;
-                            const dataNueva = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(resto) : resto;
-                            const creado = await pb.collection("inventario").create({ doc_id: codSync, data: dataNueva, negocio_id: miNegocioId }, { requestKey: null });
-                            pLoc.pb_id = creado.id;
-                            pLoc.sync_pendiente = false;
-                        }
-                        if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
-                        try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (_) {}
-                    } catch (e) {
-                        console.warn(`⚠️ Stock de ${codSync} quedó pendiente para subir:`, e);
-                    }
+        if (pLoc.cos !== undefined) pNube.data.cos = pLoc.cos;
+        if (pLoc.cos_promedio !== undefined) pNube.data.cos_promedio = pLoc.cos_promedio;
+        if (pLoc.iva !== undefined) pNube.data.iva = pLoc.iva;
+        if (pLoc.pv !== undefined) pNube.data.pv = pLoc.pv;
+        if (pLoc.pre_sucursales) pNube.data.pre_sucursales = pLoc.pre_sucursales;
+        pNube.data.updatedAt = Date.now();
+
+        const dataLimpia = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(pNube.data) : pNube.data;
+        if (pNube.data._ult_compras) dataLimpia._ult_compras = pNube.data._ult_compras;
+        if (pNube.data._ult_ventas) dataLimpia._ult_ventas = pNube.data._ult_ventas;
+
+        await pb.collection("inventario").update(pNube.id, { data: dataLimpia, negocio_id: miNegocioId }, { requestKey: null });
+
+        if (deltaSumar > 0) pLoc.stock[suc] = pNube.data.stock[suc];
+        pLoc.pb_id = pNube.id;
+        pLoc.sync_pendiente = false;
+        pLoc.stock_pendiente = false;
+        pLoc._syncEnVuelo = 0;
+    } else {
+        const { pb_id, sync_pendiente, stock_pendiente, _syncEnVuelo, ...resto } = pLoc;
+        const dataNueva = typeof limpiarProductoParaNube === 'function' ? limpiarProductoParaNube(resto) : resto;
+        dataNueva._ult_compras = [String(idCompra)];
+        const creado = await pb.collection("inventario").create({ doc_id: codSync, data: dataNueva, negocio_id: miNegocioId }, { requestKey: null });
+        pLoc.pb_id = creado.id;
+        pLoc.sync_pendiente = false;
+        pLoc.stock_pendiente = false;
+        pLoc._syncEnVuelo = 0;
+    }
+    if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
+    try { localStorage.setItem("pos_precision_v6", JSON.stringify(inv)); } catch (_) {}
+} catch (e) {
+    pLoc.sync_pendiente = true;
+    pLoc.stock_pendiente = true;
+    pLoc._syncEnVuelo = 0;
+    if (window.dbLocal && dbLocal.productos) await dbLocal.productos.put(pLoc).catch(() => {});
+    console.warn(`⚠️ Stock de ${codSync} quedó pendiente para subir:`, e);
+}
                 }
 
                 // C. Subir ticket de compra
@@ -7636,8 +7711,10 @@ window.guardarAjusteStock = async function() {
             }
 
             let stockDespuesReal = parseFloat(nuevoStock.toFixed(3));
-            let diferencia = parseFloat((stockDespuesReal - stockAntesReal).toFixed(3));
-
+            if (Math.abs(diferencia) < 0.0005) {
+    document.getElementById('modalAjusteStock').style.display = 'none';
+    return;
+}
             if (typeof pMaestro.stock !== 'object' || pMaestro.stock === null) {
                 pMaestro.stock = {};
             }
@@ -16629,13 +16706,30 @@ window.vaciarAuditoriaBorrados = async function() {
 // ====================================================================
 window.sincronizarCambiosRecientes = async function() {
     if (!navigator.onLine || typeof pb === 'undefined') return;
+    if (window._sincronizandoDeltaInv) return;
 
+    const miNegocioId = (typeof window.obtenerNegocioIdActual === 'function' && window.obtenerNegocioIdActual()) ||
+        (pb.authStore?.isValid && (pb.authStore.model?.negocio_id || pb.authStore.record?.negocio_id)) ||
+        localStorage.getItem('pos_negocio_id_saas') ||
+        localStorage.getItem('pos_negocio_id') ||
+        '';
+
+    // 🔒 Candado multi-tenant: si aún no hay negocio_id identificado, no descargamos a ciegas
+    if (!miNegocioId) {
+        console.warn("⚠️ Sincronización Delta omitida: negocio_id no disponible.");
+        return;
+    }
+
+    window._sincronizandoDeltaInv = true;
     console.log("⚡ Buscando cambios recientes en la nube (Sincronización Delta)...");
+
     try {
-        // 1. Calculamos la fecha límite (Ej: Traer todo lo modificado en los últimos 3 días)
+        // 1. Calculamos la fecha límite (últimos 3 días)
         let fechaLimite = new Date();
         fechaLimite.setDate(fechaLimite.getDate() - 3);
         let fStr = fechaLimite.toISOString().replace('T', ' ');
+        const negEsc = String(miNegocioId).replace(/"/g, '\\"');
+        const filtroDelta = `negocio_id = "${negEsc}" && updated >= "${fStr}"`;
 
         // 2. Pedimos los cambios recientes en lotes suaves de 100
         let res = [];
@@ -16644,7 +16738,7 @@ window.sincronizarCambiosRecientes = async function() {
 
         while (pagina <= totalPaginas) {
             let lote = await pb.collection('inventario').getList(pagina, 100, {
-                filter: `updated >= "${fStr}"`,
+                filter: filtroDelta,
                 sort: '-updated',
                 requestKey: null
             });
@@ -16662,18 +16756,31 @@ window.sincronizarCambiosRecientes = async function() {
 
         if (!res || res.length === 0) return;
 
+        // Referencia unificada al catálogo en memoria (por si inv existe en scope léxico además de window.inv)
+        const refInv = (typeof inv !== 'undefined' && inv) ? inv : (window.inv || null);
+        const ahoraMs = Date.now();
+        const vistosEnLote = new Set();
         let actualizados = [];
+
         res.forEach(r => {
+            // Doble validación en cliente por si hay registros mal etiquetados
+            if (r.negocio_id && String(r.negocio_id) !== String(miNegocioId)) return;
+
             let d = (r.data && typeof r.data === 'object') ? { ...r.data } : { ...r };
-            let codOriginal = d.id || r.doc_id || r.id;
-            
+            let codOriginal = r.doc_id || d.id || d.cod || r.id;
+
             d.id = String(codOriginal).trim();
             if (!d.id || d.id === 'undefined' || d.id === 'null') return;
 
-            const actualRAM = window.inv ? window.inv[d.id] : null;
+            // Como viene ordenado por -updated, si hubiera duplicados en PB nos quedamos solo con el más reciente
+            if (vistosEnLote.has(d.id)) return;
+            vistosEnLote.add(d.id);
+
+            const actualRAM = refInv ? refInv[d.id] : (window.inv ? window.inv[d.id] : null);
             if (actualRAM) {
-                // 🛡️ 1. Si este producto tiene un cambio de stock offline pendiente de subir, no lo pisamos
-                if (actualRAM.sync_pendiente === true) return;
+                // 🛡️ 1. Si tiene cambios locales pendientes o una venta/compra subiendo en este instante, no lo pisamos
+                if (actualRAM.sync_pendiente === true || actualRAM.stock_pendiente === true) return;
+                if (actualRAM._syncEnVuelo && (ahoraMs - Number(actualRAM._syncEnVuelo)) < 20000) return;
 
                 // 🛡️ 2. Si la RAM tiene una actualización más reciente que la descarga Delta, no retrocedemos
                 const tsRAM = Number(actualRAM.updatedAt) || 0;
@@ -16682,34 +16789,43 @@ window.sincronizarCambiosRecientes = async function() {
                 if (tsRAM > 0 && tsNube === 0 && r.updated && tsRAM > new Date(r.updated).getTime()) return;
             }
 
-            d.pb_id = r.id; // Protegemos ID de PocketBase
-            d.cod = d.cod || d.id; // Protección de buscador
+            d.pb_id = r.id;
+            d.cod = d.cod || d.id;
+            d.sync_pendiente = false;
+            d.stock_pendiente = false;
+            d._syncEnVuelo = 0;
 
-            // Lo inyectamos en la memoria RAM
-            if (window.inv) window.inv[d.id] = d;
-            actualizados.push(d);
+            if (actualRAM && typeof actualRAM === 'object') {
+                Object.assign(actualRAM, d);
+                if (window.inv) window.inv[d.id] = actualRAM;
+                actualizados.push(actualRAM);
+            } else {
+                if (refInv) refInv[d.id] = d;
+                if (window.inv) window.inv[d.id] = d;
+                actualizados.push(d);
+            }
         });
 
-        // 3. Lo inyectamos en el disco duro local
+        // 3. Guardamos en IndexedDB y respaldo localStorage
         if (actualizados.length > 0) {
             if (window.dbLocal && dbLocal.productos) {
-                await dbLocal.productos.bulkPut(actualizados).catch(()=>{});
+                await dbLocal.productos.bulkPut(actualizados).catch(() => {});
             }
-            
-            // Actualizamos la copia de seguridad vieja
+
             try {
-                localStorage.setItem("pos_precision_v6", JSON.stringify(window.inv || {}));
-            } catch(eLS) {}
-            
+                localStorage.setItem("pos_precision_v6", JSON.stringify(refInv || window.inv || {}));
+            } catch (eLS) {}
+
             console.log(`✅ Delta completado: ${actualizados.length} productos actualizados/nuevos integrados al equipo.`);
-            
-            // Refresca la vista si el usuario está en el catálogo
+
             if (typeof renderI === 'function' && typeof tabActual !== 'undefined' && tabActual === 'i-tab') {
                 renderI();
             }
         }
     } catch (e) {
         console.warn("⚠️ Sincronización Delta en pausa:", e);
+    } finally {
+        window._sincronizandoDeltaInv = false;
     }
 };
 // Lo arrancamos 4 segundos después de abrir la app
